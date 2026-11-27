@@ -550,6 +550,15 @@ def get_dashboard_html() -> str:
           <span class="pulse-dot"></span>
           <span>Sistema en Vivo</span>
         </div>
+        <a class="btn btn-outline btn-sm" href="/pricing" target="_blank">
+          🛒 Página de Precios
+        </a>
+        <a class="btn btn-outline btn-sm" href="/portal" target="_blank">
+          👤 Portal Cliente
+        </a>
+        <button class="btn btn-outline btn-sm" onclick="openCreateClientModal()">
+          ➕ Nuevo Cliente
+        </button>
         <button class="btn btn-outline btn-sm" onclick="fetchDashboardData()">
           🔄 Actualizar
         </button>
@@ -580,10 +589,21 @@ def get_dashboard_html() -> str:
         <button class="btn btn-outline btn-sm" onclick="openStripeConfigModal()">
           ⚙️ Configurar Stripe Live
         </button>
+        <button class="btn btn-outline btn-sm" id="purgeDemoBtn" style="display: none; color: #fbbf24; border-color: rgba(245,158,11,0.4);" onclick="purgeDemoAccountsAction()">
+          🧹 Limpiar Cuentas Demo
+        </button>
         <button class="btn btn-primary btn-sm" onclick="switchTab('tab-billing')">
           Panel de Cobros
         </button>
       </div>
+    </div>
+
+    <!-- Production Readiness Strip -->
+    <div id="readinessStrip" style="background: rgba(17,24,39,0.7); border: 1px solid var(--border-card); border-radius: 12px; padding: 0.85rem 1.25rem; margin-bottom: 1.75rem; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; justify-content: space-between;">
+      <div style="font-size: 0.84rem; color: var(--text-muted);" id="readinessSummaryText">
+        🔍 Verificando estado de producción para cobros...
+      </div>
+      <div id="readinessPills" style="display: flex; gap: 0.5rem; flex-wrap: wrap;"></div>
     </div>
 
     <!-- KPI Metric Cards -->
@@ -783,12 +803,14 @@ def get_dashboard_html() -> str:
             <div class="form-group">
               <label class="form-label">Concepto / Plan</label>
               <select id="chargeTierSelect" class="form-select" onchange="onChargeTierChange()">
-                <option value="pro" data-price="19.99">TruthGPT Pro — $19.99 USD / mes</option>
-                <option value="ultra" data-price="99.99">TruthGPT Ultra — $99.99 USD / mes</option>
-                <option value="enterprise" data-price="499.00">TruthGPT Enterprise — $499.00 USD / mes</option>
-                <option value="topup_pack_starter" data-price="5.00">Top-Up 500k Tokens — $5.00 USD</option>
-                <option value="topup_pack_pro" data-price="19.00">Top-Up 2.5M Tokens — $19.00 USD</option>
-                <option value="custom" data-price="">Monto Personalizado (USD)</option>
+                <option value="pro" data-price="19.99" data-yearly="199.90">TruthGPT Pro — $19.99/mes ($199.90/año)</option>
+                <option value="ultra" data-price="99.99" data-yearly="999.00">TruthGPT Ultra — $99.99/mes ($999.00/año)</option>
+                <option value="enterprise" data-price="499.00" data-yearly="4990.00">TruthGPT Enterprise — $499.00/mes ($4990.00/año)</option>
+                <option value="pack_starter" data-price="5.00" data-yearly="5.00">Top-Up 500k Tokens — $5.00 USD</option>
+                <option value="pack_pro" data-price="19.00" data-yearly="19.00">Top-Up 2.5M Tokens — $19.00 USD</option>
+                <option value="pack_scale" data-price="65.00" data-yearly="65.00">Top-Up 10M Tokens — $65.00 USD</option>
+                <option value="pack_enterprise" data-price="250.00" data-yearly="250.00">Top-Up 50M Tokens — $250.00 USD</option>
+                <option value="custom" data-price="" data-yearly="">Monto Personalizado (USD)</option>
               </select>
             </div>
 
@@ -983,21 +1005,169 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
     </div>
   </div>
 
+  <!-- Modal Configuración Stripe Live & Producción -->
+  <div id="stripeConfigModal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.82); z-index: 9999; align-items: center; justify-content: center; backdrop-filter: blur(8px);">
+    <div style="background: #111827; border: 1px solid rgba(99, 102, 241, 0.45); border-radius: 16px; padding: 1.75rem; max-width: 560px; width: 92%; color: #f3f4f6; max-height: 92vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+        <div>
+          <h3 style="font-weight: 700; font-size: 1.2rem;">⚙️ Configuración de Stripe & Producción</h3>
+          <p style="font-size: 0.8rem; color: #9ca3af;">Guarda tus claves en <code>truthgpt_cloud/.env</code> y valida conexión en vivo</p>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="closeStripeConfigModal()">✕</button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 0.85rem; margin-bottom: 1rem;">
+        <div class="form-group">
+          <label class="form-label">STRIPE_SECRET_KEY (sk_test_... o sk_live_...)</label>
+          <input id="cfgStripeSecret" type="password" class="form-input" placeholder="sk_live_..." />
+        </div>
+        <div class="form-group">
+          <label class="form-label">STRIPE_PUBLISHABLE_KEY (pk_test_... o pk_live_...)</label>
+          <input id="cfgStripePub" type="text" class="form-input" placeholder="pk_live_..." />
+        </div>
+        <div class="form-group">
+          <label class="form-label">STRIPE_WEBHOOK_SECRET (whsec_...)</label>
+          <input id="cfgStripeWebhook" type="password" class="form-input" placeholder="whsec_..." />
+        </div>
+        <div class="form-group">
+          <label class="form-label">TRUTHGPT_BASE_URL (tu dominio HTTPS público)</label>
+          <input id="cfgBaseUrl" type="text" class="form-input" placeholder="https://api.tudominio.com" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">TRUTHGPT_ADMIN_TOKEN (protege este dashboard en producción)</label>
+          <input id="cfgAdminToken" type="password" class="form-input" placeholder="Opcional: token secreto de administrador" />
+        </div>
+      </div>
+
+      <div style="background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 0.85rem; margin-bottom: 1rem;">
+        <div style="font-size: 0.78rem; color: #9ca3af; margin-bottom: 0.35rem;">URL Webhook para registrar en Stripe Dashboard:</div>
+        <div style="display: flex; gap: 0.5rem; align-items: center;">
+          <input id="cfgWebhookDisplayUrl" type="text" readonly class="form-input" style="flex:1; font-family: monospace; font-size: 0.78rem;" />
+          <button class="btn btn-outline btn-sm" onclick="copyWebhookEndpoint()">📋 Copiar</button>
+        </div>
+        <div style="font-size: 0.74rem; color: #9ca3af; margin-top: 0.4rem;">
+          Eventos: <code>checkout.session.completed</code>, <code>invoice.payment_succeeded</code>, <code>invoice.payment_failed</code>, <code>customer.subscription.updated</code>, <code>customer.subscription.deleted</code>, <code>charge.refunded</code>
+        </div>
+      </div>
+
+      <div id="cfgResultMsg" style="display:none; font-size:0.83rem; padding:0.65rem; border-radius:8px; margin-bottom:0.85rem;"></div>
+
+      <div style="display: flex; gap: 0.65rem; flex-wrap: wrap;">
+        <button class="btn btn-outline" onclick="testStripeConnectionAction()">🔌 Probar Conexión</button>
+        <button class="btn btn-emerald" style="flex: 1;" onclick="saveStripeConfigAction()">💾 Guardar y Conectar Stripe</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Crear Nuevo Cliente -->
+  <div id="createClientModal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.82); z-index: 9999; align-items: center; justify-content: center; backdrop-filter: blur(8px);">
+    <div style="background: #111827; border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 16px; padding: 1.75rem; max-width: 440px; width: 92%; color: #f3f4f6;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+        <h3 style="font-weight: 700; font-size: 1.15rem;">➕ Registrar Nuevo Cliente</h3>
+        <button class="btn btn-outline btn-sm" onclick="closeCreateClientModal()">✕</button>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 0.85rem; margin-bottom: 1.25rem;">
+        <div class="form-group">
+          <label class="form-label">Nombre / Empresa</label>
+          <input id="newClientName" type="text" class="form-input" placeholder="Ej: Acme Research Corp" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">Correo electrónico</label>
+          <input id="newClientEmail" type="email" class="form-input" placeholder="billing@acme.ai" />
+        </div>
+      </div>
+      <div style="display: flex; gap: 0.65rem;">
+        <button class="btn btn-outline" style="flex: 1;" onclick="closeCreateClientModal()">Cancelar</button>
+        <button class="btn btn-emerald" style="flex: 2;" onclick="createNewClientAction()">✅ Crear Cliente y Cobrar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Token Admin -->
+  <div id="adminAuthModal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.86); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(8px);">
+    <div style="background: #111827; border: 1px solid rgba(99, 102, 241, 0.55); border-radius: 16px; padding: 1.75rem; max-width: 420px; width: 92%; color: #f3f4f6;">
+      <h3 style="font-weight: 700; margin-bottom: 0.4rem;">🔐 Acceso Administrativo</h3>
+      <p style="font-size: 0.84rem; color: #9ca3af; margin-bottom: 1rem;">Este servidor requiere <code>TRUTHGPT_ADMIN_TOKEN</code> para ver métricas y gestionar cobros.</p>
+      <input id="adminTokenInput" type="password" class="form-input" style="width:100%; margin-bottom:1rem;" placeholder="Pega tu TRUTHGPT_ADMIN_TOKEN" />
+      <button class="btn btn-primary" style="width:100%;" onclick="submitAdminToken()">Desbloquear Dashboard</button>
+    </div>
+  </div>
+
   <div class="toast-box" id="toastContainer"></div>
 
   <script>
     let dashboardState = null;
 
+    function getAdminHeaders(extra = {}) {
+      const tok = sessionStorage.getItem('tgpt_admin_token');
+      const headers = { ...extra };
+      if (tok) headers['X-Admin-Token'] = tok;
+      return headers;
+    }
+
+    async function adminFetch(url, options = {}) {
+      const opts = { ...options, headers: getAdminHeaders(options.headers || {}) };
+      const res = await fetch(url, opts);
+      if (res.status === 401 || res.status === 403) {
+        const modal = document.getElementById('adminAuthModal');
+        if (modal) modal.style.display = 'flex';
+      }
+      return res;
+    }
+
+    function submitAdminToken() {
+      const val = document.getElementById('adminTokenInput').value.trim();
+      if (!val) return;
+      sessionStorage.setItem('tgpt_admin_token', val);
+      document.getElementById('adminAuthModal').style.display = 'none';
+      fetchDashboardData();
+    }
+
     async function fetchDashboardData() {
       try {
-        const res = await fetch('/api/v1/cloud/dashboard/overview');
-        if (!res.ok) throw new Error('Error de conexión con el servidor');
+        const res = await adminFetch('/api/v1/cloud/dashboard/overview');
+        if (!res.ok) throw new Error('Error de conexión (' + res.status + ')');
         const data = await res.json();
         dashboardState = data;
         renderDashboard(data);
+        fetchReadinessData();
       } catch (err) {
         showToast('⚠️ No se pudo actualizar el dashboard: ' + err.message);
       }
+    }
+
+    async function fetchReadinessData() {
+      try {
+        const res = await adminFetch('/api/v1/cloud/billing/readiness');
+        if (!res.ok) return;
+        const r = await res.json();
+        const stripText = document.getElementById('readinessSummaryText');
+        const pills = document.getElementById('readinessPills');
+        const purgeBtn = document.getElementById('purgeDemoBtn');
+        if (!stripText || !pills) return;
+
+        if (r.ready_for_live_charges) {
+          stripText.innerHTML = '✅ <strong style="color:#34d399;">100% LISTO PARA COBROS REALES</strong> — Stripe Live, Webhook y Seguridad verificados.';
+        } else if (r.ready_for_test_charges) {
+          stripText.innerHTML = '🧪 <strong style="color:#a5b4fc;">STRIPE TEST ACTIVO</strong> — Pendientes para producción: ' + (r.blockers.length || 0) + ' bloqueador(es).';
+        } else {
+          stripText.innerHTML = '⚡ <strong style="color:#fbbf24;">MODO SANDBOX</strong> — Configura <code>STRIPE_SECRET_KEY</code> para empezar a cobrar dinero real.';
+        }
+
+        const c = r.checks || {};
+        const makePill = (ok, label) => `<span class="status-badge ${ok ? 'status-active' : 'status-at_risk'}">${ok ? '✓' : '!'} ${label}</span>`;
+        pills.innerHTML = [
+          makePill(c.stripe_live_mode, c.stripe_live_mode ? 'Stripe Live' : (c.stripe_secret_configured ? 'Stripe Test' : 'Stripe Key')),
+          makePill(c.stripe_webhook_secret_configured, 'Webhook HMAC'),
+          makePill(c.public_https_url, 'HTTPS Público'),
+          makePill(c.jwt_secret_customized, 'JWT Seguro'),
+          makePill(c.admin_token_configured, 'Admin Token'),
+        ].join('');
+
+        if (purgeBtn) {
+          purgeBtn.style.display = (c.demo_accounts_remaining && c.demo_accounts_remaining > 0) ? 'inline-flex' : 'none';
+        }
+      } catch (e) {}
     }
 
     function renderDashboard(data) {
@@ -1261,22 +1431,32 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
       }
     }
 
+    function getSelectedBillingAmount() {
+      const tierSel = document.getElementById('chargeTierSelect');
+      const cycle = document.getElementById('chargeCycleSelect').value;
+      const opt = tierSel.selectedOptions[0];
+      if (tierSel.value === 'custom') {
+        return parseFloat(document.getElementById('customAmountInput').value) || 0;
+      }
+      if (cycle === 'yearly' && opt && opt.dataset.yearly) {
+        return parseFloat(opt.dataset.yearly);
+      }
+      return parseFloat((opt && opt.dataset.price) || 19.99);
+    }
+
     async function createCheckoutSessionAction() {
       const uid = document.getElementById('chargeUserSelect').value;
       const tier = document.getElementById('chargeTierSelect').value;
       const cycle = document.getElementById('chargeCycleSelect').value;
-      let amount = parseFloat(document.getElementById('chargeTierSelect').selectedOptions[0].dataset.price || 0);
+      const amount = getSelectedBillingAmount();
 
-      if (tier === 'custom') {
-        amount = parseFloat(document.getElementById('customAmountInput').value);
-        if (!amount || amount <= 0) {
-          alert('Por favor introduce un monto válido.');
-          return;
-        }
+      if (tier === 'custom' && (!amount || amount <= 0)) {
+        alert('Por favor introduce un monto válido.');
+        return;
       }
 
       try {
-        const res = await fetch('/api/v1/cloud/billing/checkout-session', {
+        const res = await adminFetch('/api/v1/cloud/billing/checkout-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1301,14 +1481,10 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
     async function createPaymentLinkAction() {
       const uid = document.getElementById('chargeUserSelect').value;
       const tier = document.getElementById('chargeTierSelect').value;
-      let amount = parseFloat(document.getElementById('chargeTierSelect').selectedOptions[0].dataset.price || 19.99);
-
-      if (tier === 'custom') {
-        amount = parseFloat(document.getElementById('customAmountInput').value) || 19.99;
-      }
+      const amount = getSelectedBillingAmount() || 19.99;
 
       try {
-        const res = await fetch('/api/v1/cloud/billing/payment-link', {
+        const res = await adminFetch('/api/v1/cloud/billing/payment-link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1321,6 +1497,8 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
         if (data.success) {
           showPaymentLinkResult(data.payment_url);
           showToast('🔗 Enlace directo generado. ¡Listo para compartir!');
+        } else {
+          showToast('❌ Error: ' + (data.detail || data.error));
         }
       } catch (e) {
         showToast('❌ Error: ' + e.message);
@@ -1330,16 +1508,12 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
     async function chargeUserDirectAction() {
       const uid = document.getElementById('chargeUserSelect').value;
       const tier = document.getElementById('chargeTierSelect').value;
-      let amount = parseFloat(document.getElementById('chargeTierSelect').selectedOptions[0].dataset.price || 19.99);
-
-      if (tier === 'custom') {
-        amount = parseFloat(document.getElementById('customAmountInput').value) || 19.99;
-      }
+      const amount = getSelectedBillingAmount() || 19.99;
 
       if (!confirm(`¿Confirmas procesar el cobro inmediato de $${amount.toFixed(2)} USD a ${uid}?`)) return;
 
       try {
-        const res = await fetch('/api/v1/cloud/billing/charge-direct', {
+        const res = await adminFetch('/api/v1/cloud/billing/charge-direct', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1360,6 +1534,148 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
       }
     }
 
+    function openStripeConfigModal() {
+      const m = document.getElementById('stripeConfigModal');
+      const whUrl = document.getElementById('cfgWebhookDisplayUrl');
+      const baseInput = document.getElementById('cfgBaseUrl');
+      if (whUrl) whUrl.value = window.location.origin + '/api/v1/cloud/billing/webhook/stripe';
+      if (baseInput && !baseInput.value) baseInput.value = window.location.origin;
+      const msg = document.getElementById('cfgResultMsg');
+      if (msg) msg.style.display = 'none';
+      if (m) m.style.display = 'flex';
+    }
+
+    function closeStripeConfigModal() {
+      const m = document.getElementById('stripeConfigModal');
+      if (m) m.style.display = 'none';
+    }
+
+    function copyWebhookEndpoint() {
+      const el = document.getElementById('cfgWebhookDisplayUrl');
+      if (!el) return;
+      navigator.clipboard.writeText(el.value);
+      showToast('📋 URL de Webhook copiada.');
+    }
+
+    async function saveStripeConfigAction() {
+      const sec = document.getElementById('cfgStripeSecret').value.trim();
+      const pub = document.getElementById('cfgStripePub').value.trim();
+      const wh = document.getElementById('cfgStripeWebhook').value.trim();
+      const baseUrl = document.getElementById('cfgBaseUrl').value.trim();
+      const admTok = document.getElementById('cfgAdminToken').value.trim();
+      const msgBox = document.getElementById('cfgResultMsg');
+
+      const payload = { test_after_save: true };
+      if (sec) payload.stripe_secret_key = sec;
+      if (pub) payload.stripe_publishable_key = pub;
+      if (wh) payload.stripe_webhook_secret = wh;
+      if (baseUrl) payload.base_url = baseUrl;
+      if (admTok) payload.admin_token = admTok;
+
+      try {
+        const res = await adminFetch('/api/v1/cloud/billing/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.detail || data.error || 'Error guardando configuración');
+        }
+        if (admTok) sessionStorage.setItem('tgpt_admin_token', admTok);
+        if (msgBox) {
+          const testOk = data.test_connection ? data.test_connection.connected : true;
+          msgBox.style.display = 'block';
+          msgBox.style.background = testOk ? 'rgba(16,185,129,0.16)' : 'rgba(245,158,11,0.16)';
+          msgBox.style.color = testOk ? '#34d399' : '#fbbf24';
+          msgBox.textContent = data.test_connection
+            ? (data.test_connection.message || data.test_connection.error)
+            : '✅ Configuración guardada en truthgpt_cloud/.env';
+        }
+        showToast('✅ Credenciales actualizadas.');
+        fetchDashboardData();
+      } catch (e) {
+        if (msgBox) {
+          msgBox.style.display = 'block';
+          msgBox.style.background = 'rgba(244,63,94,0.16)';
+          msgBox.style.color = '#fda4af';
+          msgBox.textContent = e.message;
+        }
+      }
+    }
+
+    async function testStripeConnectionAction() {
+      const msgBox = document.getElementById('cfgResultMsg');
+      try {
+        const res = await adminFetch('/api/v1/cloud/billing/test-connection');
+        const data = await res.json();
+        if (msgBox) {
+          msgBox.style.display = 'block';
+          msgBox.style.background = data.connected ? 'rgba(16,185,129,0.16)' : 'rgba(244,63,94,0.16)';
+          msgBox.style.color = data.connected ? '#34d399' : '#fda4af';
+          msgBox.textContent = data.connected
+            ? `✅ Conectado a Stripe (${data.mode.toUpperCase()})`
+            : `❌ ${data.error || 'Sin conexión'}`;
+        }
+      } catch (e) {
+        showToast('❌ Error probando Stripe: ' + e.message);
+      }
+    }
+
+    function openCreateClientModal() {
+      const m = document.getElementById('createClientModal');
+      if (m) m.style.display = 'flex';
+    }
+
+    function closeCreateClientModal() {
+      const m = document.getElementById('createClientModal');
+      if (m) m.style.display = 'none';
+    }
+
+    async function createNewClientAction() {
+      const name = document.getElementById('newClientName').value.trim() || 'Cliente TruthGPT';
+      const email = document.getElementById('newClientEmail').value.trim();
+      if (!email || !email.includes('@')) {
+        alert('Introduce un correo electrónico válido.');
+        return;
+      }
+      try {
+        const res = await adminFetch('/api/v1/cloud/auth/signup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, name, initial_tier: 'free' }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.detail || 'No se pudo registrar el cliente');
+        }
+        closeCreateClientModal();
+        showToast(`✅ Cliente ${name} creado (${data.user_id}).`);
+        await fetchDashboardData();
+        switchTab('tab-billing');
+        const sel = document.getElementById('chargeUserSelect');
+        if (sel) sel.value = data.user_id;
+      } catch (e) {
+        showToast('❌ Error: ' + e.message);
+      }
+    }
+
+    async function purgeDemoAccountsAction() {
+      if (!confirm('¿Eliminar todas las cuentas demo/semilla (usr_default_demo, etc.) para dejar la base limpia de producción?')) return;
+      try {
+        const res = await adminFetch('/api/v1/cloud/billing/admin/purge-demo', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          showToast(`🧹 ${data.removed_count} cuentas demo eliminadas.`);
+          fetchDashboardData();
+        } else {
+          showToast('❌ Error: ' + (data.detail || 'No autorizado'));
+        }
+      } catch (e) {
+        showToast('❌ Error: ' + e.message);
+      }
+    }
+
     function quickChargeUser(userId, userName) {
       switchTab('tab-billing');
       const sel = document.getElementById('chargeUserSelect');
@@ -1372,7 +1688,7 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
       if (!reason) return;
 
       try {
-        const res = await fetch('/api/v1/cloud/subscription/cancel', {
+        const res = await adminFetch('/api/v1/cloud/subscription/cancel', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user_id: userId, reason: reason })
@@ -1389,7 +1705,7 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
 
     async function reactivateUserAction(userId) {
       try {
-        const res = await fetch('/api/v1/cloud/subscription/reactivate', {
+        const res = await adminFetch('/api/v1/cloud/subscription/reactivate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user_id: userId })
@@ -1407,7 +1723,7 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
     async function openCustomerPortalAction() {
       const uid = document.getElementById('chargeUserSelect').value;
       try {
-        const res = await fetch('/api/v1/cloud/billing/portal-session', {
+        const res = await adminFetch('/api/v1/cloud/billing/portal-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ user_id: uid })
@@ -1573,7 +1889,7 @@ $env:STRIPE_WEBHOOK_SECRET="whsec_tu_webhook_aqui"</pre>
       }
 
       try {
-        const res = await fetch('/api/v1/cloud/billing/charge-direct', {
+        const res = await adminFetch('/api/v1/cloud/billing/charge-direct', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(window._pendingPayment)

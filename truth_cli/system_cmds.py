@@ -99,7 +99,9 @@ def register_system_commands(app: typer.Typer):
                     console.print(table)
                 sys.exit(0 if status == "healthy" else 1)
         except Exception:
-            console.print(Panel(f"[yellow]⚠ API Server is currently OFFLINE.[/yellow]\n[dim]Note: Run 'truth serve' to start the backend.[/dim]\n\n[bold white]Local System Integrity:[/bold white]\n✓ CUDA/MPS: {'Active' if torch.cuda.is_available() else 'Disabled'}\n✓ Python Core: {sys.version.split()[0]}\n✓ Registry: Connected", title="🏥 Health Check (Local Mode)", border_style="yellow"))
+            mps_avail = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+            accel_status = "Active (CUDA)" if torch.cuda.is_available() else ("Active (MPS)" if mps_avail else "Disabled")
+            console.print(Panel(f"[yellow]⚠ API Server is currently OFFLINE.[/yellow]\n[dim]Note: Run 'truth serve' to start the backend.[/dim]\n\n[bold white]Local System Integrity:[/bold white]\n✓ CUDA/MPS: {accel_status}\n✓ Python Core: {sys.version.split()[0]}\n✓ Registry: Connected", title="🏥 Health Check (Local Mode)", border_style="yellow"))
 
     @app.command()
     def metrics(

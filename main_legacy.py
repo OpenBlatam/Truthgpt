@@ -29,11 +29,31 @@ for handler in list(root_logger.handlers):
     root_logger.removeHandler(handler)
 
 # Redirect all warnings/errors to a file for persistent agential observability
-log_dir = Path(__file__).resolve().parent / "truthgpt_collected" / "logs"
-log_dir.mkdir(parents=True, exist_ok=True)
-file_handler = logging.FileHandler(log_dir / "truthgpt.log", encoding="utf-8")
-file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
-root_logger.addHandler(file_handler)
+def _resolve_log_dir() -> Path:
+    import tempfile
+    candidates = [
+        Path(__file__).resolve().parent / "truthgpt_collected" / "logs",
+        Path.home() / ".truthgpt" / "logs",
+        Path(tempfile.gettempdir()) / "truthgpt_logs",
+    ]
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.touch()
+            probe.unlink(missing_ok=True)
+            return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+log_dir = _resolve_log_dir()
+try:
+    file_handler = logging.FileHandler(log_dir / "truthgpt.log", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    root_logger.addHandler(file_handler)
+except OSError:
+    pass
 
 # Configure loguru to write to its OWN per-process file. Sharing "truthgpt.log"
 # with the stdlib FileHandler above (or with a second running instance) made

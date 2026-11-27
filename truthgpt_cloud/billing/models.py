@@ -48,17 +48,25 @@ class Invoice:
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     description: str = "TruthGPT Cloud Service Charge"
     items: List[Dict[str, Any]] = field(default_factory=list)
+    transaction_id: Optional[str] = None
+    stripe_session_id: Optional[str] = None
+    stripe_payment_intent_id: Optional[str] = None
+    stripe_invoice_id: Optional[str] = None
+    is_sandbox: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     def to_text_receipt(self) -> str:
         """Render a clean text invoice receipt."""
+        mode_tag = " [SANDBOX]" if self.is_sandbox else ""
+        tx_line = f"Transaction ID:  {self.transaction_id}\n" if self.transaction_id else ""
         return (
             f"========================================================\n"
-            f" 🧾 TRUTHGPT CLOUD - OFFICIAL INVOICE RECEIPT\n"
+            f" 🧾 TRUTHGPT CLOUD - OFFICIAL INVOICE RECEIPT{mode_tag}\n"
             f"========================================================\n"
             f"Invoice ID:      {self.invoice_id}\n"
+            f"{tx_line}"
             f"Customer ID:     {self.user_id}\n"
             f"Description:     {self.description}\n"
             f"Subscription:    {self.tier_id.upper()} ({self.billing_cycle})\n"
@@ -164,6 +172,7 @@ class UserSubscription:
     total_requests: int = 0
     stripe_customer_id: Optional[str] = None
     stripe_subscription_id: Optional[str] = None
+    cancel_at_period_end: bool = False
 
     def __post_init__(self):
         if self.last_active_at is None:

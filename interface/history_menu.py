@@ -34,9 +34,23 @@ from interface.cc_style import (
 # Persistence paths
 # ---------------------------------------------------------------------------
 
-_HISTORY_DIR = Path(__file__).resolve().parent.parent / "truthgpt_collected" / "Truthgpt_sessions"
+def _resolve_history_dir() -> Path:
+    import tempfile
+    for cand in (
+        Path(__file__).resolve().parent.parent / "truthgpt_collected" / "Truthgpt_sessions",
+        Path.home() / ".truthgpt" / "sessions",
+        Path(tempfile.gettempdir()) / "truthgpt_sessions",
+    ):
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+_HISTORY_DIR = _resolve_history_dir()
 _HISTORY_FILE = _HISTORY_DIR / "activity_history.jsonl"
-_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _persist_event(entry: Dict[str, Any]) -> None:

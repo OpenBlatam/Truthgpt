@@ -29,6 +29,7 @@ class IssueTokenRequest(BaseModel):
     tier: Optional[str] = "pro"
     expires_in_seconds: Optional[int] = 3600
     scopes: Optional[List[str]] = None
+    api_key: Optional[str] = None
 
 
 class ApplyPromoRequest(BaseModel):
@@ -309,9 +310,12 @@ class RegisterAlertRuleRequest(BaseModel):
 class CheckoutSessionRequest(BaseModel):
     user_id: str = "usr_default_demo"
     tier_id: str = "pro"
+    pack_id: Optional[str] = None
     amount_usd: Optional[float] = None
     billing_cycle: str = "monthly"  # "monthly", "yearly", "one_time"
     customer_email: Optional[str] = None
+    customer_name: Optional[str] = None
+    promo_code: Optional[str] = None
     success_url: Optional[str] = None
     cancel_url: Optional[str] = None
 
@@ -320,6 +324,7 @@ class PaymentLinkRequest(BaseModel):
     amount_usd: float = 19.99
     description: str = "TruthGPT Cloud Service / Plan Pro"
     user_id: Optional[str] = None
+    customer_email: Optional[str] = None
 
 
 class PortalSessionRequest(BaseModel):
@@ -338,6 +343,7 @@ class CancelSubscriptionRequest(BaseModel):
     user_id: str
     reason: Optional[str] = "Usuario canceló suscripción"
     feedback: Optional[str] = None
+    at_period_end: Optional[bool] = False
 
 
 class ReactivateSubscriptionRequest(BaseModel):
@@ -349,6 +355,9 @@ class BillingConfigUpdateRequest(BaseModel):
     stripe_secret_key: Optional[str] = None
     stripe_publishable_key: Optional[str] = None
     stripe_webhook_secret: Optional[str] = None
+    base_url: Optional[str] = None
+    admin_token: Optional[str] = None
+    jwt_secret: Optional[str] = None
     test_after_save: Optional[bool] = True
 
 
@@ -361,6 +370,32 @@ class CheckoutCompleteRequest(BaseModel):
     customer_name: Optional[str] = None
     customer_email: Optional[str] = None
     description: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+class RegisterCheckoutRequest(BaseModel):
+    email: str
+    name: str = "Cliente TruthGPT"
+    tier_id: Optional[str] = "pro"
+    pack_id: Optional[str] = None
+    billing_cycle: str = "monthly"
+    promo_code: Optional[str] = None
+    amount_usd: Optional[float] = None
+    success_url: Optional[str] = None
+    cancel_url: Optional[str] = None
+
+
+class TokenPackPurchaseRequest(BaseModel):
+    user_id: str = "usr_default_demo"
+    pack_id: str
+    payment_method: str = "stripe_card"
+    promo_code: Optional[str] = None
+
+
+class RefundPaymentRequest(BaseModel):
+    transaction_id: str
+    amount_usd: Optional[float] = None
+    reason: Optional[str] = "requested_by_customer"
 
 
 __all__ = [
@@ -412,4 +447,7 @@ __all__ = [
     "ReactivateSubscriptionRequest",
     "BillingConfigUpdateRequest",
     "CheckoutCompleteRequest",
+    "RegisterCheckoutRequest",
+    "TokenPackPurchaseRequest",
+    "RefundPaymentRequest",
 ]

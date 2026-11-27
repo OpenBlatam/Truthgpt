@@ -10,6 +10,7 @@ import uuid
 import logging
 from typing import Dict, List, Optional, Any, Union
 
+from ..core.env import get_jwt_secret
 from ..core.exceptions import AuthenticationError
 
 logger = logging.getLogger("TruthGPT.JWT")
@@ -21,8 +22,6 @@ try:
 except ImportError:
     _HAS_PYJWT = False
 
-# Default secret key for symmetric JWT tokens (fallback if not in environment)
-_DEFAULT_JWT_SECRET = os.environ.get("TRUTHGPT_JWT_SECRET", "tgpt_cloud_sovereign_jwt_secret_key_2026_x89")
 _DEFAULT_ISSUER = "truthgpt:cloud:auth"
 _DEFAULT_AUDIENCE = "truthgpt:cloud:api"
 
@@ -70,7 +69,7 @@ def create_session_jwt(
     if custom_claims:
         payload.update(custom_claims)
 
-    key = secret_key or _DEFAULT_JWT_SECRET
+    key = secret_key or get_jwt_secret()
     token = jwt.encode(payload, key, algorithm=algorithm)
     # PyJWT 2.x returns str
     return token if isinstance(token, str) else token.decode("utf-8")
@@ -104,7 +103,7 @@ def verify_session_jwt(
     if not _HAS_PYJWT:
         raise RuntimeError("The 'PyJWT' library is required for JWT token verification.")
 
-    key = secret_key or _DEFAULT_JWT_SECRET
+    key = secret_key or get_jwt_secret()
     allowed_algs = algorithms or ["HS256", "EdDSA"]
 
     options = {

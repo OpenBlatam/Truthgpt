@@ -198,7 +198,31 @@ class WebhookManager:
                 else:
                     if not webhook.target_url or "fail" in webhook.target_url:
                         raise ConnectionError(f"Simulated connection failure to {webhook.target_url}")
-                    status_code, body = 200, "OK"
+                    from ..core.env import is_test_mode
+                    is_placeholder = "example.com" in webhook.target_url or "example.org" in webhook.target_url
+                    if not is_test_mode() and not is_placeholder and webhook.target_url.startswith(("http://", "https://")):
+                        import urllib.request
+                        import urllib.error
+                        body_bytes = json.dumps({
+                            "event_id": event.event_id,
+                            "event_type": event.event_type,
+                            "user_id": event.user_id,
+                            "timestamp": event.timestamp,
+                            "data": event.data,
+                        }).encode("utf-8")
+                        http_req = urllib.request.Request(webhook.target_url, data=body_bytes, method="POST")
+                        http_req.add_header("Content-Type", "application/json")
+                        http_req.add_header("X-TruthGPT-Event", event.event_type)
+                        http_req.add_header("X-TruthGPT-Signature", event.signature)
+                        try:
+                            with urllib.request.urlopen(http_req, timeout=5) as resp:
+                                status_code = resp.status
+                                body = resp.read().decode("utf-8", errors="replace")[:500]
+                        except urllib.error.HTTPError as he:
+                            status_code = he.code
+                            body = he.read().decode("utf-8", errors="replace")[:500] if he.fp else str(he)
+                    else:
+                        status_code, body = 200, "OK"
 
                 last_status = status_code
                 last_body = body

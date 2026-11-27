@@ -7,7 +7,7 @@ import asyncio
 import json
 import time
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header
 from fastapi.responses import StreamingResponse
 
 from ..models import (
@@ -15,7 +15,8 @@ from ..models import (
     BatchChatRequest,
     OpenAIChatRequest,
 )
-from ..dependencies import resolve_user
+from ..dependencies import resolve_user, resolve_effective_user_id
+from ...core.exceptions import TruthGPTCloudError
 from ...routing.router import cloud_router
 from ...client.client import TruthGPTCloudClient
 
@@ -41,11 +42,17 @@ async def list_models():
 @router.post("/api/v1/cloud/chat/completions")
 @router.post("/api/v1/cloud/chat")
 @router.post("/api/v1/chat")
-async def chat_completions(req: ChatCompletionRequest, auth_user: str = Depends(resolve_user)):
+async def chat_completions(
+    req: ChatCompletionRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """
     Tier-aware chat inference with formal Z3 verification and Proof Certificate.
     """
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
     try:
         response = await cloud_router.route_inference(
             prompt=req.prompt,
@@ -56,6 +63,8 @@ async def chat_completions(req: ChatCompletionRequest, auth_user: str = Depends(
             constraints=req.constraints
         )
         return {"success": True, "response": response.to_dict()}
+    except (TruthGPTCloudError, HTTPException):
+        raise
     except PermissionError as pe:
         raise HTTPException(status_code=402, detail=str(pe))
     except Exception as e:
@@ -129,11 +138,17 @@ async def openai_chat_completions(req: OpenAIChatRequest, auth_user: str = Depen
 
 
 @router.post("/api/v1/cloud/chat/completions/stream")
-async def chat_completions_stream(req: ChatCompletionRequest, auth_user: str = Depends(resolve_user)):
+async def chat_completions_stream(
+    req: ChatCompletionRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """
     Server-Sent Events (SSE) streaming endpoint for live token generation.
     """
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
 
     async def sse_generator():
         async for chunk in cloud_router.stream_inference(
@@ -150,9 +165,15 @@ async def chat_completions_stream(req: ChatCompletionRequest, auth_user: str = D
 
 
 @router.post("/api/v1/cloud/chat/batch")
-async def batch_chat(req: BatchChatRequest, auth_user: str = Depends(resolve_user)):
+async def batch_chat(
+    req: BatchChatRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """Execute multiple prompts concurrently in a single batch request."""
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
     client = TruthGPTCloudClient(user_id=uid)
     results = await client.batch_ask_async(req.prompts, enable_formal_verification=bool(req.enable_formal_verification))
     return {"success": True, "count": len(results), "responses": [r.to_dict() for r in results]}

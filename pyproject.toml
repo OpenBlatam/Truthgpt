@@ -35,7 +35,7 @@ dependencies = [
     # LLM Development
     "transformers>=4.35.0",
     "accelerate>=0.25.0",
-    "bitsandbytes>=0.41.0",
+    "bitsandbytes>=0.41.0; sys_platform != 'darwin'",
     "peft>=0.6.0",
     
     # GPU Optimization
@@ -62,12 +62,21 @@ dependencies = [
     
     # Storage & Caching
     "redis>=5.0.0",
+    "diskcache>=5.6.0",
+    "sqlalchemy>=2.0.0",
+    "aiosqlite>=0.19.0",
     
-    # Utilities
+    # CLI, TUI & Utilities
     "python-dotenv>=1.0.0",
+    "pydantic-settings>=2.0.0",
     "pyyaml>=6.0.1",
     "rich>=13.7.0",
     "typer>=0.9.0",
+    "prompt-toolkit>=3.0.40",
+    "loguru>=0.7.0",
+    "tenacity>=8.2.0",
+    "certifi>=2023.7.22",
+    "cryptography>=41.0.0",
     "tqdm>=4.66.0",
     
     # Compression
@@ -114,6 +123,9 @@ truthgpt = "truth_cli:app"
 
 [tool.setuptools]
 packages = ["optimization_core", "truth_cli", "truthgpt_cloud"]
+
+[tool.setuptools.package-dir]
+optimization_core = "."
 
 [tool.black]
 line-length = 100

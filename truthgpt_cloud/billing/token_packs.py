@@ -43,9 +43,18 @@ def get_token_pack_catalog() -> List[Dict[str, Any]]:
     return [dict(p) for p in TOKEN_PACK_CATALOG]
 
 
+def normalize_pack_id(pack_id: str) -> str:
+    """Normalize aliases like 'topup_pack_starter' -> 'pack_starter'."""
+    clean = (pack_id or "").strip().lower()
+    if clean.startswith("topup_"):
+        clean = clean[len("topup_"):]
+    return clean
+
+
 def get_token_pack(pack_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieve token pack definition by pack ID, or None if not found."""
-    return next((p for p in TOKEN_PACK_CATALOG if p["pack_id"] == pack_id), None)
+    """Retrieve token pack definition by pack ID (supports 'topup_pack_*' aliases), or None if not found."""
+    normalized = normalize_pack_id(pack_id)
+    return next((p for p in TOKEN_PACK_CATALOG if p["pack_id"] == normalized), None)
 
 
 def validate_token_pack_id(pack_id: str) -> Dict[str, Any]:
@@ -67,6 +76,7 @@ def validate_token_pack_id(pack_id: str) -> Dict[str, Any]:
 __all__ = [
     "TOKEN_PACK_CATALOG",
     "get_token_pack_catalog",
+    "normalize_pack_id",
     "get_token_pack",
     "validate_token_pack_id",
 ]

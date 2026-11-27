@@ -12,8 +12,11 @@ if hasattr(sys.stdout, 'reconfigure'):
 # Ensure paths are ready before loading the kernel
 from pathlib import Path
 current_dir = Path(__file__).resolve().parent
-if str(current_dir) not in sys.path:
-    sys.path.insert(0, str(current_dir))
+_cur_str = str(current_dir)
+if not sys.path or sys.path[0] != _cur_str:
+    if _cur_str in sys.path:
+        sys.path.remove(_cur_str)
+    sys.path.insert(0, _cur_str)
 
 from core.kernel.truthgpt_kernel import TruthGPTKernel
 
@@ -52,12 +55,17 @@ async def main_loop():
         await kernel.stop()
 
 def _console_hint() -> str:
+    if sys.platform == "win32":
+        shell_hint = "Run it directly in a Windows console — PowerShell or cmd.exe:\n\n    truthgpt\n"
+    elif sys.platform == "darwin":
+        shell_hint = "Run it directly in macOS Terminal or iTerm2:\n\n    truthgpt\n"
+    else:
+        shell_hint = "Run it directly in an interactive terminal:\n\n    truthgpt\n"
     return (
         "\nTruthGPT needs a real interactive terminal (the TUI uses prompt_toolkit).\n"
-        "Run it directly in a Windows console — PowerShell or cmd.exe:\n\n"
-        "    python main.py\n\n"
-        "Do NOT run it through a pipe, redirected stdin, Git Bash/MSYS, or a non-TTY\n"
-        "environment (e.g. `python main.py | tee`, or from a CI/agent shell).\n"
+        + shell_hint
+        + "\nDo NOT run it through a pipe, redirected stdin, or a non-TTY\n"
+        "environment (e.g. `truthgpt | tee`, or from a CI/agent shell).\n"
         "Or set TRUTHGPT_HEADLESS=1 to run in non-interactive background mode.\n"
     )
 

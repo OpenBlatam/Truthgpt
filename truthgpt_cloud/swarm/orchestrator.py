@@ -472,7 +472,7 @@ class CloudSwarmOrchestrator(ISwarmOrchestrator):
         max_depth: int = 3,
         branching_factor: int = 3,
         min_confidence_threshold: float = 0.70,
-        user_id: str = "usr_cloud_default",
+        user_id: str = "usr_default_demo",
     ) -> TreeOfThoughtsTrace:
         """
         Execute Tree-of-Thoughts (ToT) multi-branch exploratory reasoning with formal SMT invariant verification,
@@ -599,7 +599,7 @@ class CloudSwarmOrchestrator(ISwarmOrchestrator):
         max_depth: int = 3,
         branching_factor: int = 3,
         min_confidence_threshold: float = 0.70,
-        user_id: str = "usr_cloud_default",
+        user_id: str = "usr_default_demo",
     ) -> TreeOfThoughtsTrace:
         """Synchronous wrapper for run_tree_of_thoughts."""
         try:

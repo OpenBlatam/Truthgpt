@@ -3,7 +3,10 @@
 Encapsulates promotional rules, discount percentages, and coupon validation.
 """
 
+import os
 from typing import Optional, Tuple, Dict, Any
+
+from ..core.env import is_production_mode
 
 VALID_PROMO_CODES: Dict[str, Dict[str, Any]] = {
     "TRUTH2026": {
@@ -19,21 +22,28 @@ VALID_PROMO_CODES: Dict[str, Dict[str, Any]] = {
     "SINGULARITY100": {
         "code": "SINGULARITY100",
         "discount_ratio": 1.00,
-        "description": "100% de descuento para investigadores académicos y proyectos clave.",
+        "description": "100% de descuento para investigadores académicos y proyectos clave (solo sandbox/admin).",
+        "sandbox_only": True,
     },
     "FREE100": {
         "code": "FREE100",
         "discount_ratio": 1.00,
-        "description": "100% de descuento promocional de prueba gratuita.",
+        "description": "100% de descuento promocional de prueba gratuita (solo sandbox/admin).",
+        "sandbox_only": True,
     },
 }
 
 
 def calculate_promo_discount(
-    base_amount: float, promo_code: Optional[str]
+    base_amount: float,
+    promo_code: Optional[str],
+    allow_free_promos: Optional[bool] = None,
 ) -> Tuple[float, float, Optional[str]]:
     """
     Calculate discount amount in USD given a base price and optional promotional coupon code.
+
+    In production mode, 100%-discount sandbox codes (FREE100, SINGULARITY100) are blocked
+    unless TRUTHGPT_ALLOW_FREE_PROMOS=1 or allow_free_promos=True is explicitly provided.
 
     Returns:
         (final_amount_usd, discount_usd, applied_promo_code)
@@ -45,6 +55,12 @@ def calculate_promo_discount(
     promo = VALID_PROMO_CODES.get(code_clean)
 
     if promo:
+        if promo.get("sandbox_only"):
+            if allow_free_promos is None:
+                allow_free_promos = (not is_production_mode()) or (os.environ.get("TRUTHGPT_ALLOW_FREE_PROMOS") == "1")
+            if not allow_free_promos:
+                return max(0.0, round(base_amount, 2)), 0.0, None
+
         discount_ratio = promo["discount_ratio"]
         if discount_ratio >= 1.0:
             discount_usd = round(base_amount, 2)

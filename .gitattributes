@@ -1,0 +1,4 @@
+# Enforce LF line endings for shell scripts and Unix CLI launchers across OSes
+*.sh text eol=lf
+truth text eol=lf
+truthgpt text eol=lf

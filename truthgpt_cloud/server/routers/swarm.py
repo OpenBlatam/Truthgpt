@@ -5,14 +5,15 @@ Handles swarm execution, live SSE debate streams, adversarial debates, and graph
 
 import json
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query, Depends
+from fastapi import APIRouter, HTTPException, Query, Depends, Header
 from fastapi.responses import StreamingResponse, PlainTextResponse
 
 from ..models import (
     SwarmExecuteRequest,
     SwarmDebateRequest,
 )
-from ..dependencies import resolve_user
+from ..dependencies import resolve_user, resolve_effective_user_id
+from ...core.exceptions import TruthGPTCloudError
 from ...swarm.orchestrator import cloud_swarm
 from ...billing.subscription import subscription_manager
 
@@ -33,9 +34,15 @@ async def get_swarm_graph(
 
 
 @router.post("/api/v1/cloud/swarm/execute")
-async def execute_swarm(req: SwarmExecuteRequest, auth_user: str = Depends(resolve_user)):
+async def execute_swarm(
+    req: SwarmExecuteRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """Execute an autonomous multi-agent swarm research round."""
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
     try:
         subscription_manager.record_activity(uid, tokens=500, operation="swarm_execution")
     except Exception:
@@ -48,14 +55,22 @@ async def execute_swarm(req: SwarmExecuteRequest, auth_user: str = Depends(resol
             max_agents=req.max_agents or 5
         )
         return {"success": True, "trace": trace.to_dict()}
+    except (TruthGPTCloudError, HTTPException):
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/api/v1/cloud/swarm/stream")
-async def stream_swarm_endpoint(req: SwarmExecuteRequest, auth_user: str = Depends(resolve_user)):
+async def stream_swarm_endpoint(
+    req: SwarmExecuteRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """Server-Sent Events (SSE) streaming endpoint for live multi-agent swarm reasoning and debate rounds."""
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
     try:
         subscription_manager.record_activity(uid, tokens=500, operation="swarm_stream")
     except Exception:
@@ -86,9 +101,15 @@ async def list_swarm_topologies():
 
 
 @router.post("/api/v1/cloud/swarm/debate")
-async def execute_swarm_debate_endpoint(req: SwarmDebateRequest, auth_user: str = Depends(resolve_user)):
+async def execute_swarm_debate_endpoint(
+    req: SwarmDebateRequest,
+    auth_user: str = Depends(resolve_user),
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_admin_token: Optional[str] = Header(None),
+):
     """Execute a Red Team vs Blue Team formal adversarial debate session."""
-    uid = req.user_id if req.user_id and req.user_id != "usr_default_demo" else auth_user
+    uid = resolve_effective_user_id(req.user_id, auth_user, x_api_key, authorization, x_admin_token)
     res = await cloud_swarm.execute_adversarial_debate(
         topic=req.topic,
         proponent_claim=req.proponent_claim,

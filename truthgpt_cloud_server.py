@@ -100,6 +100,39 @@ from truthgpt_cloud import (
 )
 
 
+def print_billing_readiness(strict: bool = False) -> bool:
+    """Print production billing readiness status and return whether live charges are ready."""
+    from truthgpt_cloud.billing.subscription import DEMO_SEED_USER_IDS
+    from truthgpt_cloud.core.env import get_billing_readiness_report, load_cloud_env
+
+    load_cloud_env()
+    demo_count = sum(1 for uid in getattr(subscription_manager, "_users", {}) if uid in DEMO_SEED_USER_IDS)
+    report = get_billing_readiness_report(demo_accounts_count=demo_count)
+
+    print("=" * 72)
+    print(f">> [Billing Check] Entorno: {report['environment']} | Modo Stripe: {report['mode']}")
+    print(f">> [URLs] Pricing: {report['urls']['pricing']}")
+    print(f">> [URLs] Portal:  {report['urls']['portal']}")
+    print(f">> [URLs] Admin:   {report['urls']['dashboard']}")
+    print(f">> [URLs] Webhook: {report['urls']['stripe_webhook']}")
+    print(
+        f">> [Status] Test charges ready: {report['ready_for_test_charges']} | "
+        f"Live charges ready: {report['ready_for_live_charges']}"
+    )
+    if report["blockers"]:
+        print(">> [Blockers]")
+        for blocker in report["blockers"]:
+            print(f"   - [BLOCKED] {blocker}")
+    if report["warnings"]:
+        print(">> [Warnings]")
+        for warning in report["warnings"]:
+            print(f"   - [WARN] {warning}")
+    print("=" * 72)
+    if strict:
+        return bool(report["ready_for_live_charges"])
+    return bool(report["ready_for_live_charges"] or report["ready_for_test_charges"])
+
+
 def start_server(host: str = "0.0.0.0", port: int = 8080):
     """Run TruthGPT Cloud FastAPI Server with Executive Dashboard and Payment Gateway."""
     import sys
@@ -110,14 +143,37 @@ def start_server(host: str = "0.0.0.0", port: int = 8080):
             pass
     print("=" * 72)
     print(f">> [TruthGPT Cloud] Server starting on http://localhost:{port}")
-    print(f">> [Dashboard] Panel Ejecutivo de Cobros y Churn: http://localhost:{port}/dashboard")
-    print(f">> [API Docs] Swagger / OpenAPI: http://localhost:{port}/docs")
+    print(f">> [Pricing]   Planes y Compra Publica: http://localhost:{port}/pricing")
+    print(f">> [Portal]    Portal de Cliente:       http://localhost:{port}/portal")
+    print(f">> [Dashboard] Panel Ejecutivo Admin:   http://localhost:{port}/dashboard")
+    print(f">> [API Docs]  Swagger / OpenAPI:       http://localhost:{port}/docs")
     print("=" * 72)
+    print_billing_readiness(strict=False)
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":
-    start_server(port=8080)
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="TruthGPT Cloud Billing & Inference Server")
+    parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
+    parser.add_argument("--port", type=int, default=8080, help="TCP port to listen on")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate Stripe and production billing readiness and exit",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Require live production readiness (sk_live_*, whsec_*, HTTPS, JWT, Admin Token) when used with --check",
+    )
+    cli_args = parser.parse_args()
+    if cli_args.check:
+        ready = print_billing_readiness(strict=cli_args.strict)
+        sys.exit(0 if ready else 1)
+    start_server(host=cli_args.host, port=cli_args.port)
 
 
 __all__ = [

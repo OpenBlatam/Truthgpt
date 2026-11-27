@@ -1,6 +1,7 @@
 import sys
 import os
 import io
+from pathlib import Path
 
 # Fix Windows cp1252 encoding crash with emojis
 if sys.platform == "win32":
@@ -78,6 +79,34 @@ if len(sys.argv) > 1 or _is_test_env:
     register_all_commands()
 
 
+def _find_main_entry() -> Path:
+    """Locate TruthGPT's main.py entry point across editable, home, and cwd layouts."""
+    raw_candidates = [
+        Path(__file__).resolve().parent.parent / "main.py",
+    ]
+    if "TRUTHGPT_HOME" in os.environ:
+        home_env = Path(os.environ["TRUTHGPT_HOME"])
+        raw_candidates.extend([
+            home_env / "main.py",
+            home_env / "optimization_core" / "main.py",
+        ])
+    raw_candidates.extend([
+        Path.home() / ".truthgpt" / "main.py",
+        Path.home() / ".truthgpt" / "optimization_core" / "main.py",
+        Path.cwd() / "main.py",
+    ])
+
+    candidates = list(dict.fromkeys(raw_candidates))
+    for cand in candidates:
+        if cand.exists():
+            return cand
+
+    raise SystemExit(
+        "Entry point 'main.py' not found. Checked:\n  - "
+        + "\n  - ".join(str(p) for p in candidates)
+    )
+
+
 @app.callback(invoke_without_command=True)
 def main_callback(ctx: typer.Context):
     """Default callback that launches the dashboard if no command is provided."""
@@ -86,29 +115,11 @@ def main_callback(ctx: typer.Context):
         # can never accidentally import a stray "main" module from another clone
         # on sys.path (the cause of "cannot import name 'main_loop' from 'main'").
         import importlib.util
-        main_candidates = [
-            Path(__file__).resolve().parent.parent / "main.py",
-            Path.cwd() / "main.py",
-        ]
-        if "TRUTHGPT_HOME" in os.environ:
-            main_candidates.append(Path(os.environ["TRUTHGPT_HOME"]) / "main.py")
-            main_candidates.append(Path(os.environ["TRUTHGPT_HOME"]) / "optimization_core" / "main.py")
-        main_candidates.extend([
-            Path.home() / ".truthgpt" / "main.py",
-            Path.home() / ".truthgpt" / "optimization_core" / "main.py",
-        ])
 
-        main_path = None
-        for cand in main_candidates:
-            if cand.exists():
-                main_path = cand
-                break
-
-        if not main_path:
-            raise SystemExit(
-                "Entry point 'main.py' not found. Checked:\n  - "
-                + "\n  - ".join(str(p) for p in main_candidates)
-            )
+        main_path = _find_main_entry()
+        main_dir = str(main_path.resolve().parent)
+        if main_dir not in sys.path:
+            sys.path.insert(0, main_dir)
 
         spec = importlib.util.spec_from_file_location("main", main_path)
         main_mod = importlib.util.module_from_spec(spec)
@@ -125,7 +136,22 @@ def main_callback(ctx: typer.Context):
         try:
             asyncio.run(main_mod.main_loop())
         except KeyboardInterrupt:
-            pass
+            raise SystemExit(0)
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if (
+                err_name == "NoConsoleScreenBufferError"
+                or "ConsoleScreenBuffer" in str(exc)
+                or isinstance(exc, EOFError)
+            ):
+                hint = (
+                    main_mod._console_hint()
+                    if hasattr(main_mod, "_console_hint")
+                    else "TruthGPT requires an interactive terminal. Set TRUTHGPT_HEADLESS=1 for non-interactive mode."
+                )
+                print(hint, file=sys.stderr)
+                raise SystemExit(0 if os.environ.get("TRUTHGPT_HEADLESS") == "1" else 1)
+            raise
 
 if __name__ == "__main__":
     app()

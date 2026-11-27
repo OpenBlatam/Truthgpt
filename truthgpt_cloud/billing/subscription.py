@@ -12,15 +12,18 @@ import uuid
 import logging
 import threading
 import hashlib
+import inspect
 from dataclasses import asdict
-from datetime import datetime, timezone
-from typing import Dict, List, Optional, Any, Union, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Any, Union, Tuple, Set
 
 from ..core.tiers import CloudTier, get_tier_config
+from ..core.env import is_production_mode, is_test_mode
 from ..core.exceptions import (
     QuotaExceededError,
     TierUnauthorizedError,
     AuthenticationError,
+    PaymentRequiredError,
     TruthGPTCloudError,
 )
 from ..core.interfaces import ISubscriptionManager
@@ -29,6 +32,34 @@ from ..storage import StorageBackend, AtomicJsonStorage, SqliteStorageBackend, M
 from .gateways import PaymentGatewayService
 
 logger = logging.getLogger("TruthGPT.CloudBilling")
+
+DEMO_SEED_USER_IDS: Set[str] = {
+    "usr_default_demo",
+    "usr_pro_sample",
+    "usr_ultra_enterprise",
+    "usr_enterprise_sample",
+    "usr_truthgpt_user",
+    "usr_churned_sample",
+    "usr_at_risk_sample",
+}
+
+DEMO_SEED_API_KEYS: Set[str] = {
+    "tgpt_cloud_live_demo_free_key_001",
+    "tgpt_cloud_live_pro_sample_key_002",
+    "tgpt_cloud_live_ultra_sovereign_003",
+    "tgpt_cloud_live_enterprise_sample_004",
+    "tgpt_cloud_live_truthgpt_user_key_777",
+    "tgpt_cloud_live_biolab_revoked_key_005",
+    "tgpt_cloud_live_fintech_key_006",
+}
+
+
+def _filter_dataclass_kwargs(cls: Any, raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter dictionary keys to valid constructor parameters for forward/backward compatibility."""
+    if not isinstance(raw, dict):
+        return {}
+    valid = set(inspect.signature(cls.__init__).parameters.keys()) - {"self"}
+    return {k: v for k, v in raw.items() if k in valid}
 
 
 def mask_api_key(key: Optional[str], visible_chars: int = 4) -> str:
@@ -123,13 +154,18 @@ class SubscriptionManager(ISubscriptionManager):
                     self._storage = MemoryStorageBackend()
                 else:
                     backend_type = os.environ.get("TRUTHGPT_STORAGE_BACKEND", "json").lower()
-                    if backend_type == "sqlite" and (storage_path.endswith(".db") or storage_path.endswith(".sqlite")):
+                    if backend_type == "sqlite":
+                        if not (storage_path.endswith(".db") or storage_path.endswith(".sqlite")):
+                            base_dir = os.path.dirname(os.path.abspath(storage_path))
+                            storage_path = os.path.join(base_dir, "cloud_subscriptions_db.db")
+                            self.storage_path = storage_path
                         self._storage = SqliteStorageBackend(storage_path)
                     else:
                         self._storage = AtomicJsonStorage(storage_path)
 
         self._users: Dict[str, UserSubscription] = {}
         self._api_key_to_user: Dict[str, str] = {}
+        self._processed_stripe_events: Set[str] = set()
         self._load_storage()
 
     @property
@@ -151,13 +187,14 @@ class SubscriptionManager(ISubscriptionManager):
         if raw_data:
             for uid, udata in raw_data.items():
                 usage_dict = udata.get("usage", {})
-                usage = UsageRecord(**usage_dict) if usage_dict else UsageRecord()
-                invoices = [Invoice(**inv) for inv in udata.get("invoices", [])]
+                usage = UsageRecord(**_filter_dataclass_kwargs(UsageRecord, usage_dict)) if usage_dict else UsageRecord()
+                invoices = [Invoice(**_filter_dataclass_kwargs(Invoice, inv)) for inv in udata.get("invoices", [])]
                 tier_val = CloudTier(udata.get("tier", "free"))
 
                 # Load api keys detail if present
                 api_details = [
-                    ApiKeyInfo(**d) for d in udata.get("api_key_details", udata.get("api_keys_detail", []))
+                    ApiKeyInfo(**_filter_dataclass_kwargs(ApiKeyInfo, d))
+                    for d in udata.get("api_key_details", udata.get("api_keys_detail", []))
                 ]
 
                 user = UserSubscription(
@@ -191,13 +228,15 @@ class SubscriptionManager(ISubscriptionManager):
                     total_requests=int(udata.get("total_requests", getattr(usage, "daily_request_count", 0))),
                     stripe_customer_id=udata.get("stripe_customer_id", (udata.get("payment_details") or {}).get("stripe_customer_id")),
                     stripe_subscription_id=udata.get("stripe_subscription_id"),
+                    cancel_at_period_end=bool(udata.get("cancel_at_period_end", False)),
                 )
                 self._users[uid] = user
                 for key in user.api_keys:
                     self._api_key_to_user[key] = uid
                     self._api_key_to_user[hash_api_key(key)] = uid
 
-        self._ensure_demo_users()
+        if not is_production_mode() and os.environ.get("TRUTHGPT_DISABLE_DEMO_SEEDS") != "1":
+            self._ensure_demo_users()
         self._sync_security_registry()
 
     def _sync_security_registry(self) -> None:
@@ -323,11 +362,26 @@ class SubscriptionManager(ISubscriptionManager):
                 self._save_storage()
             return len(to_remove)
 
+    def purge_demo_accounts(self) -> int:
+        """Remove all seeded demo/sample accounts before live production launch."""
+        with self._lock:
+            to_remove = [uid for uid in list(self._users.keys()) if uid in DEMO_SEED_USER_IDS]
+            for uid in to_remove:
+                user = self._users.pop(uid, None)
+                if user:
+                    for key in user.api_keys:
+                        self._api_key_to_user.pop(key, None)
+                        self._api_key_to_user.pop(hash_api_key(key), None)
+            if to_remove:
+                self._save_storage()
+            return len(to_remove)
+
     def reset_to_seed_state(self) -> None:
         """Completely reset the in-memory database to seed state and wipe any lingering keys."""
         with self._lock:
             self._users.clear()
             self._api_key_to_user.clear()
+            self._processed_stripe_events.clear()
             self._ensure_demo_users()
             self._save_storage()
 
@@ -387,14 +441,42 @@ class SubscriptionManager(ISubscriptionManager):
 
     get_subscription = get_user
 
+    def get_user_by_email(self, email: str) -> Optional[UserSubscription]:
+        """Retrieve user by email address (case-insensitive)."""
+        clean_email = (email or "").strip().lower()
+        if not clean_email:
+            return None
+        with self._lock:
+            for u in self._users.values():
+                if (u.email or "").strip().lower() == clean_email:
+                    return u
+            return None
+
+    def get_user_by_stripe_customer(self, customer_id: str) -> Optional[UserSubscription]:
+        """Retrieve user by Stripe customer ID."""
+        if not customer_id:
+            return None
+        with self._lock:
+            for u in self._users.values():
+                if getattr(u, "stripe_customer_id", None) == customer_id:
+                    return u
+            return None
+
     def get_user_by_api_key(self, api_key: str) -> Optional[UserSubscription]:
         """Resolve user subscription from an API key (supports raw key or SHA-256 hash)."""
+        if not api_key:
+            return None
+        if is_production_mode() and api_key in DEMO_SEED_API_KEYS:
+            return None
         with self._lock:
             user_id = self._api_key_to_user.get(api_key)
-            if not user_id and api_key:
+            if not user_id:
                 user_id = self._api_key_to_user.get(hash_api_key(api_key))
             if user_id:
-                return self.get_user(user_id)
+                user = self.get_user(user_id)
+                if user and is_production_mode() and user.user_id in DEMO_SEED_USER_IDS:
+                    return None
+                return user
             return None
 
     def generate_new_api_key(
@@ -535,6 +617,32 @@ class SubscriptionManager(ISubscriptionManager):
 
     record_user_activity = record_usage
 
+    def _is_stripe_ref_processed(self, *refs: Optional[str]) -> bool:
+        """Check whether any Stripe event/session/invoice/payment_intent ID was already recorded."""
+        clean_refs = [r for r in refs if r]
+        if not clean_refs:
+            return False
+        with self._lock:
+            for r in clean_refs:
+                if r in self._processed_stripe_events:
+                    return True
+            for u in self._users.values():
+                for inv in u.invoices:
+                    inv_refs = {
+                        getattr(inv, "stripe_session_id", None),
+                        getattr(inv, "stripe_invoice_id", None),
+                        getattr(inv, "stripe_payment_intent_id", None),
+                    }
+                    if any(r in inv_refs for r in clean_refs):
+                        return True
+        return False
+
+    def _mark_stripe_refs_processed(self, *refs: Optional[str]) -> None:
+        with self._lock:
+            for r in refs:
+                if r:
+                    self._processed_stripe_events.add(r)
+
     def upgrade_subscription(
         self,
         user_id: str,
@@ -543,6 +651,9 @@ class SubscriptionManager(ISubscriptionManager):
         payment_method: str = "stripe_card",
         promo_code: Optional[str] = None,
         new_tier: Optional[Any] = None,
+        stripe_customer_id: Optional[str] = None,
+        stripe_subscription_id: Optional[str] = None,
+        verified_stripe_payment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Upgrade or modify subscription tier, applying optional promo codes, and create invoice."""
         tier_to_apply = target_tier if target_tier is not None else new_tier
@@ -562,36 +673,75 @@ class SubscriptionManager(ISubscriptionManager):
         # Apply promo code discount if provided
         final_amount, discount_usd, applied_promo = calculate_promo_discount(base_amount, promo_code)
 
-        # Process payment gateway
+        gw_meta: Dict[str, Any] = {}
+        if stripe_customer_id or getattr(user, "stripe_customer_id", None):
+            gw_meta["stripe_customer_id"] = stripe_customer_id or user.stripe_customer_id
+        if verified_stripe_payment is not None:
+            gw_meta["verified_stripe_payment"] = verified_stripe_payment
+            if "amount_usd" in verified_stripe_payment and verified_stripe_payment["amount_usd"] is not None:
+                final_amount = round(float(verified_stripe_payment["amount_usd"]), 2)
+                discount_usd = max(0.0, round(base_amount - final_amount, 2))
+
+        # Process payment gateway (or record verified Stripe checkout/webhook)
         payment_res = PaymentGatewayService.process_payment(
             user_id=user_id,
             amount_usd=final_amount,
             tier_id=tier_to_apply.value,
             billing_cycle=billing_cycle,
-            payment_method=payment_method
+            payment_method=payment_method,
+            description=f"Suscripción TruthGPT Cloud {target_cfg.name} ({billing_cycle})",
+            metadata=gw_meta,
         )
+
+        v_meta = verified_stripe_payment or {}
+        now_dt = datetime.now(timezone.utc)
+        next_dt = now_dt + timedelta(days=365 if billing_cycle == "yearly" else 30)
 
         # Create invoice record
         invoice = Invoice(
             invoice_id=payment_res["invoice_id"],
             user_id=user_id,
             tier_id=tier_to_apply.value,
-            amount_usd=final_amount,
+            amount_usd=round(float(final_amount), 2),
             billing_cycle=billing_cycle,
             payment_method=payment_method,
             status="paid",
             discount_applied_usd=discount_usd,
             promo_code=applied_promo,
-            created_at=datetime.now(timezone.utc).isoformat()
+            created_at=now_dt.isoformat(),
+            description=f"Suscripción TruthGPT Cloud {target_cfg.name} ({billing_cycle})",
+            transaction_id=payment_res.get("transaction_id"),
+            stripe_session_id=v_meta.get("session_id"),
+            stripe_payment_intent_id=v_meta.get("payment_intent_id") or payment_res.get("metadata", {}).get("payment_intent_id"),
+            stripe_invoice_id=v_meta.get("stripe_invoice_id"),
+            is_sandbox=bool(payment_res.get("is_sandbox", False)),
         )
 
-        # Update user tier & reset daily limit
-        user.tier = tier_to_apply
-        user.billing_cycle = billing_cycle
-        user.status = "active"
-        user.invoices.insert(0, invoice)
-        user.usage.tokens_consumed_today = 0
-        self._save_storage()
+        # Update user tier, billing schedule & clear churn flags
+        with self._lock:
+            user.tier = tier_to_apply
+            user.billing_cycle = billing_cycle
+            user.status = "active"
+            user.churn_status = "active"
+            user.churn_date = None
+            user.churn_reason = None
+            user.churn_feedback = None
+            user.cancel_at_period_end = False
+            user.subscription_start_date = now_dt.isoformat()
+            user.next_billing_date = next_dt.isoformat()
+            if stripe_customer_id:
+                user.stripe_customer_id = stripe_customer_id
+            if stripe_subscription_id:
+                user.stripe_subscription_id = stripe_subscription_id
+            user.invoices.insert(0, invoice)
+            user.total_billed_usd = round(
+                sum(inv.amount_usd for inv in user.invoices if inv.status == "paid"),
+                2,
+            )
+            user.usage.total_spent_usd = user.total_billed_usd
+            user.usage.tokens_consumed_today = 0
+            user.last_active_at = time.time()
+            self._save_storage()
 
         try:
             from ..telemetry import cloud_telemetry
@@ -636,7 +786,9 @@ class SubscriptionManager(ISubscriptionManager):
         user_id: str,
         pack_id: str,
         payment_method: str = "stripe_card",
-        promo_code: Optional[str] = None
+        promo_code: Optional[str] = None,
+        verified_stripe_payment: Optional[Dict[str, Any]] = None,
+        stripe_customer_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Purchase on-demand top-up tokens for bursts of inference and formal proofs without tier modification.
@@ -648,30 +800,49 @@ class SubscriptionManager(ISubscriptionManager):
             raise AuthenticationError(f"Usuario {user_id} no encontrado.")
 
         pack = validate_token_pack_id(pack_id)
+        canonical_pack_id = pack["pack_id"]
         base_amount = pack["price_usd"]
         final_amount, discount_usd, applied_promo = calculate_promo_discount(base_amount, promo_code)
+
+        gw_meta: Dict[str, Any] = {}
+        if stripe_customer_id or getattr(user, "stripe_customer_id", None):
+            gw_meta["stripe_customer_id"] = stripe_customer_id or user.stripe_customer_id
+        if verified_stripe_payment is not None:
+            gw_meta["verified_stripe_payment"] = verified_stripe_payment
+            if "amount_usd" in verified_stripe_payment and verified_stripe_payment["amount_usd"] is not None:
+                final_amount = round(float(verified_stripe_payment["amount_usd"]), 2)
+                discount_usd = max(0.0, round(base_amount - final_amount, 2))
 
         # Process payment gateway
         payment_res = PaymentGatewayService.process_payment(
             user_id=user.user_id,
             amount_usd=final_amount,
-            tier_id=f"topup_{pack_id}",
+            tier_id=f"topup_{canonical_pack_id}",
             billing_cycle="one_time",
-            payment_method=payment_method
+            payment_method=payment_method,
+            description=f"Recarga {pack['name']} (+{pack['tokens']:,} tokens)",
+            metadata=gw_meta,
         )
 
+        v_meta = verified_stripe_payment or {}
         # Create invoice record
         invoice = Invoice(
             invoice_id=payment_res["invoice_id"],
             user_id=user.user_id,
-            tier_id=f"topup_{pack_id}",
-            amount_usd=final_amount,
+            tier_id=f"topup_{canonical_pack_id}",
+            amount_usd=round(float(final_amount), 2),
             billing_cycle="one_time",
             payment_method=payment_method,
             status="paid",
             discount_applied_usd=discount_usd,
             promo_code=applied_promo,
-            created_at=datetime.now(timezone.utc).isoformat()
+            created_at=datetime.now(timezone.utc).isoformat(),
+            description=f"Recarga {pack['name']} (+{pack['tokens']:,} tokens)",
+            transaction_id=payment_res.get("transaction_id"),
+            stripe_session_id=v_meta.get("session_id"),
+            stripe_payment_intent_id=v_meta.get("payment_intent_id") or payment_res.get("metadata", {}).get("payment_intent_id"),
+            stripe_invoice_id=v_meta.get("stripe_invoice_id"),
+            is_sandbox=bool(payment_res.get("is_sandbox", False)),
         )
 
         # Increment purchased tokens balances
@@ -680,7 +851,15 @@ class SubscriptionManager(ISubscriptionManager):
             total_purchased = getattr(user.usage, "total_purchased_tokens", 0)
             user.usage.purchased_tokens_balance = current_purchased + pack["tokens"]
             user.usage.total_purchased_tokens = total_purchased + pack["tokens"]
+            if stripe_customer_id:
+                user.stripe_customer_id = stripe_customer_id
             user.invoices.insert(0, invoice)
+            user.total_billed_usd = round(
+                sum(inv.amount_usd for inv in user.invoices if inv.status == "paid"),
+                2,
+            )
+            user.usage.total_spent_usd = user.total_billed_usd
+            user.last_active_at = time.time()
             self._save_storage()
 
         try:
@@ -688,13 +867,13 @@ class SubscriptionManager(ISubscriptionManager):
             cloud_telemetry.record_audit_event(
                 "token_pack_purchased",
                 user.user_id,
-                {"pack_id": pack_id, "tokens_added": pack["tokens"], "amount_usd": final_amount, "new_balance": user.usage.purchased_tokens_balance}
+                {"pack_id": canonical_pack_id, "tokens_added": pack["tokens"], "amount_usd": final_amount, "new_balance": user.usage.purchased_tokens_balance}
             )
             from .webhooks import webhook_manager
             webhook_manager.emit_event(
                 "subscription.top_up",
                 user.user_id,
-                {"pack_id": pack_id, "tokens_added": pack["tokens"], "new_balance": user.usage.purchased_tokens_balance, "invoice_id": invoice.invoice_id}
+                {"pack_id": canonical_pack_id, "tokens_added": pack["tokens"], "new_balance": user.usage.purchased_tokens_balance, "invoice_id": invoice.invoice_id}
             )
         except Exception:
             pass
@@ -703,13 +882,289 @@ class SubscriptionManager(ISubscriptionManager):
             "success": True,
             "message": f"¡Paquete {pack['name']} adquirido con éxito! Se han sumado {pack['tokens']:,} tokens a tu saldo.",
             "user_id": user.user_id,
-            "pack_id": pack_id,
+            "pack_id": canonical_pack_id,
             "pack_name": pack["name"],
             "tokens_added": pack["tokens"],
             "new_purchased_balance": user.usage.purchased_tokens_balance,
             "invoice": asdict(invoice),
             "payment_details": payment_res
         }
+
+    def credit_balance(
+        self,
+        user_id: str,
+        amount_usd: float,
+        description: str = "Recarga de saldo TruthGPT Cloud",
+        payment_method: str = "stripe_card",
+        verified_stripe_payment: Optional[Dict[str, Any]] = None,
+        stripe_customer_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add prepaid USD wallet balance and issue an invoice."""
+        user = self.get_user(user_id) or self.get_user_by_api_key(user_id)
+        if not user:
+            raise AuthenticationError(f"Usuario {user_id} no encontrado.")
+        if amount_usd <= 0:
+            raise TruthGPTCloudError("El monto de recarga debe ser mayor que 0.", code="INVALID_AMOUNT", status_code=400)
+
+        meta: Dict[str, Any] = {"purchase_type": "credit_topup"}
+        if stripe_customer_id or getattr(user, "stripe_customer_id", None):
+            meta["stripe_customer_id"] = stripe_customer_id or user.stripe_customer_id
+        if verified_stripe_payment is not None:
+            meta["verified_stripe_payment"] = verified_stripe_payment
+
+        res = self.charge_user(
+            user_id=user.user_id,
+            amount_usd=amount_usd,
+            description=description,
+            payment_method=payment_method,
+            metadata=meta,
+        )
+        with self._lock:
+            user.balance_usd = round(float(getattr(user, "balance_usd", 0.0)) + float(amount_usd), 2)
+            user.usage.balance_usd = user.balance_usd
+            user.usage.credit_balance_usd = user.balance_usd
+            if stripe_customer_id:
+                user.stripe_customer_id = stripe_customer_id
+            self._save_storage()
+        res["new_balance_usd"] = user.balance_usd
+        return res
+
+    def fulfill_stripe_checkout(
+        self,
+        session_data: Dict[str, Any],
+        event_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Idempotently fulfill a verified Stripe Checkout Session (subscription, token pack, or one-time charge).
+        Safe to invoke from BOTH /checkout/verify-session and the Stripe webhook handler.
+        """
+        session_id = session_data.get("id") or session_data.get("session_id")
+        payment_intent_id = session_data.get("payment_intent_id") or (
+            session_data.get("payment_intent").get("id")
+            if isinstance(session_data.get("payment_intent"), dict)
+            else session_data.get("payment_intent")
+        )
+        cust_obj = session_data.get("customer")
+        cust_id = session_data.get("customer_id") or (cust_obj.get("id") if isinstance(cust_obj, dict) else cust_obj)
+        sub_obj = session_data.get("subscription")
+        sub_id = session_data.get("subscription_id") or (sub_obj.get("id") if isinstance(sub_obj, dict) else sub_obj)
+
+        meta = dict(session_data.get("metadata") or {})
+        uid = session_data.get("client_reference_id") or meta.get("user_id")
+        customer_email = (
+            session_data.get("customer_email")
+            or (session_data.get("customer_details") or {}).get("email")
+            or meta.get("customer_email")
+        )
+        customer_name = (
+            session_data.get("customer_name")
+            or (session_data.get("customer_details") or {}).get("name")
+            or meta.get("customer_name")
+            or (customer_email.split("@")[0] if customer_email else "Cliente TruthGPT")
+        )
+
+        # Resolve or create user
+        user = self.get_user(uid) if uid else None
+        if not user and cust_id:
+            user = self.get_user_by_stripe_customer(cust_id)
+        if not user and customer_email:
+            user = self.get_user_by_email(customer_email)
+        if not user:
+            email_to_use = customer_email or f"{uid or 'cliente'}@truthgpt.ai"
+            user = self.create_user(
+                email=email_to_use,
+                name=customer_name,
+                tier=CloudTier.FREE,
+                user_id=uid if (uid and uid.startswith("usr_")) else None,
+            )
+
+        if self._is_stripe_ref_processed(event_id, session_id, payment_intent_id):
+            return {
+                "success": True,
+                "already_processed": True,
+                "user_id": user.user_id,
+                "tier": user.tier.value,
+                "status": user.status,
+                "purchased_tokens_balance": getattr(user.usage, "purchased_tokens_balance", 0),
+                "balance_usd": user.balance_usd,
+            }
+
+        amount_usd = session_data.get("amount_usd")
+        if amount_usd is None:
+            raw_amt = session_data.get("amount_total")
+            if raw_amt is not None:
+                amount_usd = round(float(raw_amt) / 100.0, 2)
+            elif meta.get("amount_usd"):
+                amount_usd = round(float(meta["amount_usd"]), 2)
+            else:
+                amount_usd = 0.0
+
+        verified_info = {
+            "session_id": session_id,
+            "payment_intent_id": payment_intent_id,
+            "charge_id": session_data.get("charge_id"),
+            "stripe_customer_id": cust_id,
+            "stripe_subscription_id": sub_id,
+            "amount_usd": amount_usd,
+        }
+
+        tier_id = str(meta.get("tier_id") or "").strip().lower()
+        pack_id = meta.get("pack_id") or (tier_id if (tier_id.startswith("pack_") or tier_id.startswith("topup_pack_")) else None)
+        purchase_type = str(meta.get("purchase_type") or "").strip().lower()
+        billing_cycle = str(meta.get("billing_cycle") or "monthly").strip().lower()
+        promo_code = meta.get("promo_code")
+
+        if pack_id or purchase_type == "token_pack":
+            res = self.purchase_token_pack(
+                user_id=user.user_id,
+                pack_id=pack_id or tier_id,
+                payment_method="stripe_card",
+                promo_code=promo_code,
+                verified_stripe_payment=verified_info,
+                stripe_customer_id=cust_id,
+            )
+        elif tier_id in ("pro", "ultra", "enterprise", "free") and purchase_type != "custom":
+            res = self.upgrade_subscription(
+                user_id=user.user_id,
+                target_tier=tier_id,
+                billing_cycle=billing_cycle if billing_cycle in ("monthly", "yearly") else "monthly",
+                payment_method="stripe_card",
+                promo_code=promo_code,
+                stripe_customer_id=cust_id,
+                stripe_subscription_id=sub_id,
+                verified_stripe_payment=verified_info,
+            )
+        else:
+            desc = meta.get("description") or f"Pago TruthGPT Cloud ({tier_id or 'servicio'})"
+            if purchase_type == "credit_topup":
+                res = self.credit_balance(
+                    user_id=user.user_id,
+                    amount_usd=max(0.5, float(amount_usd)),
+                    description=desc,
+                    payment_method="stripe_card",
+                    verified_stripe_payment=verified_info,
+                    stripe_customer_id=cust_id,
+                )
+            else:
+                res = self.charge_user(
+                    user_id=user.user_id,
+                    amount_usd=max(0.01, float(amount_usd)),
+                    description=desc,
+                    payment_method="stripe_card",
+                    metadata={"verified_stripe_payment": verified_info, "stripe_customer_id": cust_id},
+                )
+                with self._lock:
+                    if cust_id:
+                        user.stripe_customer_id = cust_id
+                    self._save_storage()
+
+        self._mark_stripe_refs_processed(event_id, session_id, payment_intent_id)
+        res["already_processed"] = False
+        res["user_id"] = user.user_id
+        res["tier"] = user.tier.value
+        return res
+
+    def record_stripe_renewal(
+        self,
+        customer_id: Optional[str],
+        amount_usd: float,
+        stripe_invoice_id: Optional[str] = None,
+        payment_intent_id: Optional[str] = None,
+        billing_reason: Optional[str] = None,
+        subscription_id: Optional[str] = None,
+        event_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Idempotently record a recurring Stripe invoice/charge payment."""
+        if self._is_stripe_ref_processed(event_id, stripe_invoice_id, payment_intent_id):
+            return {"success": True, "already_processed": True}
+
+        user = (self.get_user(user_id) if user_id else None) or (
+            self.get_user_by_stripe_customer(customer_id) if customer_id else None
+        )
+        if not user:
+            return {"success": False, "reason": "user_not_found"}
+
+        # If this invoice is the initial subscription_create and checkout.session.completed
+        # already recorded the payment_intent or a matching invoice within the last 120s, skip duplicate.
+        if billing_reason == "subscription_create":
+            now_ts = time.time()
+            for inv in user.invoices[:5]:
+                if inv.stripe_session_id and abs(inv.amount_usd - amount_usd) < 0.02:
+                    try:
+                        inv_ts = datetime.fromisoformat(inv.created_at).timestamp()
+                        if abs(now_ts - inv_ts) < 120:
+                            self._mark_stripe_refs_processed(event_id, stripe_invoice_id, payment_intent_id)
+                            return {"success": True, "already_processed": True, "dedup_reason": "subscription_create_checkout"}
+                    except Exception:
+                        pass
+
+        if amount_usd <= 0:
+            self._mark_stripe_refs_processed(event_id, stripe_invoice_id, payment_intent_id)
+            return {"success": True, "zero_amount": True}
+
+        res = self.charge_user(
+            user_id=user.user_id,
+            amount_usd=amount_usd,
+            description="Renovación periódica Stripe TruthGPT Cloud",
+            payment_method="stripe_card",
+            metadata={
+                "verified_stripe_payment": {
+                    "stripe_invoice_id": stripe_invoice_id,
+                    "payment_intent_id": payment_intent_id,
+                    "stripe_customer_id": customer_id,
+                    "stripe_subscription_id": subscription_id,
+                }
+            },
+        )
+        with self._lock:
+            now_dt = datetime.now(timezone.utc)
+            days = 365 if user.billing_cycle == "yearly" else 30
+            user.next_billing_date = (now_dt + timedelta(days=days)).isoformat()
+            user.status = "active"
+            user.churn_status = "active"
+            if subscription_id:
+                user.stripe_subscription_id = subscription_id
+            self._save_storage()
+
+        self._mark_stripe_refs_processed(event_id, stripe_invoice_id, payment_intent_id)
+        return res
+
+    def handle_stripe_refund(
+        self,
+        payment_intent_id: Optional[str] = None,
+        charge_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
+        event_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mark matching invoice refunded and recalculate user total_billed_usd."""
+        if self._is_stripe_ref_processed(event_id):
+            return {"success": True, "already_processed": True}
+
+        updated = 0
+        with self._lock:
+            for user in self._users.values():
+                if customer_id and getattr(user, "stripe_customer_id", None) != customer_id:
+                    continue
+                for inv in user.invoices:
+                    if (
+                        (payment_intent_id and inv.stripe_payment_intent_id == payment_intent_id)
+                        or (charge_id and inv.transaction_id == charge_id)
+                    ) and inv.status != "refunded":
+                        inv.status = "refunded"
+                        updated += 1
+                if updated:
+                    user.total_billed_usd = round(
+                        sum(inv.amount_usd for inv in user.invoices if inv.status == "paid"),
+                        2,
+                    )
+                    user.usage.total_spent_usd = user.total_billed_usd
+            if updated:
+                self._save_storage()
+
+        if event_id:
+            self._mark_stripe_refs_processed(event_id)
+        return {"success": True, "refunded_invoices": updated}
 
     def charge_user(
         self,
@@ -775,94 +1230,112 @@ class SubscriptionManager(ISubscriptionManager):
         is_verification: bool = False,
         is_swarm: bool = False
     ) -> bool:
-        """Verify that user has enough quota (daily or purchased top-up balance) and record token usage."""
+        """Verify that user has active standing and enough quota (daily or purchased top-up balance) and record token usage."""
         with self._lock:
             user = self.get_user(user_id)
             if not user:
                 user = self.get_user_by_api_key(user_id)
-            if not user:
-                user = self.get_user("usr_default_demo")
-            if not user:
-                self._ensure_demo_users()
-                user = self.get_user("usr_default_demo")
 
-            tier_cfg = get_tier_config(user.tier if user else CloudTier.FREE)
+            if not user:
+                free_cfg = get_tier_config(CloudTier.FREE)
+                if estimated_tokens > free_cfg.daily_token_limit:
+                    raise QuotaExceededError(
+                        message="Límite de tokens del plan gratuito superado. Regístrate y actualiza tu plan.",
+                        limit=free_cfg.daily_token_limit,
+                        consumed=0,
+                    )
+                return True
+
+            if user.status in ("canceled", "cancelled", "suspended"):
+                raise PaymentRequiredError(
+                    message=f"La suscripción de {user.email or user.user_id} está {user.status}. Reactiva o adquiere un plan para continuar.",
+                    user_id=user.user_id,
+                    amount_due=get_tier_config(user.tier).price_monthly_usd,
+                    reason=f"subscription_{user.status}",
+                )
+            if user.status == "past_due":
+                raise PaymentRequiredError(
+                    message="Tu último pago falló (suscripción vencida). Actualiza tu método de pago para continuar.",
+                    user_id=user.user_id,
+                    amount_due=get_tier_config(user.tier).price_monthly_usd,
+                    reason="past_due",
+                )
+
+            tier_cfg = get_tier_config(user.tier)
 
             # Check daily reset (every 24 hours)
             now = time.time()
-            if user and (now - user.usage.last_reset_timestamp > 86400):
+            if now - user.usage.last_reset_timestamp > 86400:
                 user.usage.tokens_consumed_today = 0
                 user.usage.daily_request_count = 0
                 user.usage.last_reset_timestamp = now
 
             # Check token quota: daily quota + purchased top-up balance
-            if user:
-                daily_remaining = max(0, tier_cfg.daily_token_limit - user.usage.tokens_consumed_today)
-                purchased_balance = getattr(user.usage, "purchased_tokens_balance", 0)
-                total_available = daily_remaining + purchased_balance
+            daily_remaining = max(0, tier_cfg.daily_token_limit - user.usage.tokens_consumed_today)
+            purchased_balance = getattr(user.usage, "purchased_tokens_balance", 0)
+            total_available = daily_remaining + purchased_balance
 
-                if estimated_tokens > total_available:
-                    try:
-                        from .webhooks import webhook_manager
-                        webhook_manager.emit_event("quota.exceeded", user.user_id, {
-                            "consumed": user.usage.tokens_consumed_today,
-                            "limit": tier_cfg.daily_token_limit,
-                            "purchased_balance": purchased_balance,
-                            "requested_tokens": estimated_tokens
-                        })
-                    except Exception:
-                        pass
-                    raise QuotaExceededError(
-                        message=(
-                            f"Límite de tokens superado ({user.usage.tokens_consumed_today}/{tier_cfg.daily_token_limit}, saldo adicional: {purchased_balance:,}). "
-                            f"Adquiere un paquete de tokens adicional (top-up) o actualiza tu suscripción a TruthGPT Pro o Ultra."
-                        ),
-                        limit=tier_cfg.daily_token_limit,
-                        consumed=user.usage.tokens_consumed_today
-                    )
+            if estimated_tokens > total_available:
+                try:
+                    from .webhooks import webhook_manager
+                    webhook_manager.emit_event("quota.exceeded", user.user_id, {
+                        "consumed": user.usage.tokens_consumed_today,
+                        "limit": tier_cfg.daily_token_limit,
+                        "purchased_balance": purchased_balance,
+                        "requested_tokens": estimated_tokens
+                    })
+                except Exception:
+                    pass
+                raise QuotaExceededError(
+                    message=(
+                        f"Límite de tokens superado ({user.usage.tokens_consumed_today}/{tier_cfg.daily_token_limit}, saldo adicional: {purchased_balance:,}). "
+                        f"Adquiere un paquete de tokens adicional (top-up) o actualiza tu suscripción a TruthGPT Pro o Ultra."
+                    ),
+                    limit=tier_cfg.daily_token_limit,
+                    consumed=user.usage.tokens_consumed_today
+                )
 
             # Record consumption
-            if user:
-                prev_pct = (user.usage.tokens_consumed_today / max(1, tier_cfg.daily_token_limit))
+            prev_pct = (user.usage.tokens_consumed_today / max(1, tier_cfg.daily_token_limit))
 
-                # Consume from daily limit first, then from purchased balance
-                if user.usage.tokens_consumed_today < tier_cfg.daily_token_limit:
-                    daily_fill = min(estimated_tokens, tier_cfg.daily_token_limit - user.usage.tokens_consumed_today)
-                    user.usage.tokens_consumed_today += daily_fill
-                    excess = estimated_tokens - daily_fill
-                else:
-                    excess = estimated_tokens
+            # Consume from daily limit first, then from purchased balance
+            if user.usage.tokens_consumed_today < tier_cfg.daily_token_limit:
+                daily_fill = min(estimated_tokens, tier_cfg.daily_token_limit - user.usage.tokens_consumed_today)
+                user.usage.tokens_consumed_today += daily_fill
+                excess = estimated_tokens - daily_fill
+            else:
+                excess = estimated_tokens
 
-                if excess > 0:
-                    current_purchased = getattr(user.usage, "purchased_tokens_balance", 0)
-                    user.usage.purchased_tokens_balance = max(0, current_purchased - excess)
+            if excess > 0:
+                current_purchased = getattr(user.usage, "purchased_tokens_balance", 0)
+                user.usage.purchased_tokens_balance = max(0, current_purchased - excess)
 
-                user.usage.total_tokens_consumed += estimated_tokens
-                user.usage.daily_request_count += 1
-                user.total_requests = getattr(user, "total_requests", 0) + 1
-                user.last_active_at = now
-                if getattr(user, "churn_status", "active") == "at_risk":
-                    user.churn_status = "active"
-                new_pct = (user.usage.tokens_consumed_today / max(1, tier_cfg.daily_token_limit))
+            user.usage.total_tokens_consumed += estimated_tokens
+            user.usage.daily_request_count += 1
+            user.total_requests = getattr(user, "total_requests", 0) + 1
+            user.last_active_at = now
+            if getattr(user, "churn_status", "active") == "at_risk":
+                user.churn_status = "active"
+            new_pct = (user.usage.tokens_consumed_today / max(1, tier_cfg.daily_token_limit))
 
-                # Trigger warning event if 80% threshold crossed
-                if prev_pct < 0.8 <= new_pct:
-                    try:
-                        from .webhooks import webhook_manager
-                        webhook_manager.emit_event("quota.warning", user.user_id, {
-                            "consumed": user.usage.tokens_consumed_today,
-                            "limit": tier_cfg.daily_token_limit,
-                            "percentage": round(new_pct * 100, 1)
-                        })
-                    except Exception:
-                        pass
+            # Trigger warning event if 80% threshold crossed
+            if prev_pct < 0.8 <= new_pct:
+                try:
+                    from .webhooks import webhook_manager
+                    webhook_manager.emit_event("quota.warning", user.user_id, {
+                        "consumed": user.usage.tokens_consumed_today,
+                        "limit": tier_cfg.daily_token_limit,
+                        "percentage": round(new_pct * 100, 1)
+                    })
+                except Exception:
+                    pass
 
-                if is_verification:
-                    user.usage.verifications_run += 1
-                if is_swarm:
-                    user.usage.swarm_sessions_count += 1
+            if is_verification:
+                user.usage.verifications_run += 1
+            if is_swarm:
+                user.usage.swarm_sessions_count += 1
 
-                self._save_storage()
+            self._save_storage()
             return True
 
     def charge_tokens(
@@ -883,7 +1356,7 @@ class SubscriptionManager(ISubscriptionManager):
             is_verification=is_verification,
             is_swarm=is_swarm
         )
-        user = self.get_user(user_id) or self.get_user_by_api_key(user_id) or self.get_user("usr_default_demo")
+        user = self.get_user(user_id) or self.get_user_by_api_key(user_id)
         tier_cfg = get_tier_config(user.tier if user else CloudTier.FREE)
         remaining_daily = max(0, tier_cfg.daily_token_limit - (user.usage.tokens_consumed_today if user else 0))
         purchased_balance = getattr(user.usage, "purchased_tokens_balance", 0) if user else 0
@@ -906,10 +1379,16 @@ class SubscriptionManager(ISubscriptionManager):
         requested_agents: Optional[int] = None
     ) -> bool:
         """
-        Verify that user's subscription tier has access to requested feature/depth/agents.
-        Raises TierUnauthorizedError if unauthorized.
+        Verify that user's subscription tier and active status grant access to requested feature/depth/agents.
+        Raises TierUnauthorizedError or PaymentRequiredError if unauthorized.
         """
-        user = self.get_user(user_id) or self.get_user_by_api_key(user_id) or self.get_user("usr_default_demo")
+        user = self.get_user(user_id) or self.get_user_by_api_key(user_id)
+        if user and user.status in ("canceled", "cancelled", "suspended", "past_due"):
+            raise PaymentRequiredError(
+                message=f"La cuenta se encuentra en estado '{user.status}'. Actualiza o reactiva tu suscripción.",
+                user_id=user.user_id,
+                reason=f"subscription_{user.status}",
+            )
         tier = user.tier if user else CloudTier.FREE
         tier_cfg = get_tier_config(tier)
 
@@ -962,20 +1441,19 @@ class SubscriptionManager(ISubscriptionManager):
         user = self.get_user(user_id)
         if not user:
             user = self.get_user_by_api_key(user_id)
-        if not user:
+        if not user and not is_production_mode():
             user = self.get_user("usr_default_demo")
-        if not user:
-            if self._users:
-                user = next(iter(self._users.values()))
-            else:
+            if not user and os.environ.get("TRUTHGPT_DISABLE_DEMO_SEEDS") != "1":
                 self._ensure_demo_users()
-                user = self.get_user("usr_default_demo") or UserSubscription(
-                    user_id="usr_fallback",
-                    email="fallback@truthgpt.ai",
-                    name="TruthGPT User",
-                    tier=CloudTier.FREE,
-                    api_keys=["tgpt_cloud_demo_key"]
-                )
+                user = self.get_user("usr_default_demo")
+        if not user:
+            user = UserSubscription(
+                user_id=user_id or "usr_anonymous",
+                email="",
+                name="Guest User",
+                tier=CloudTier.FREE,
+                api_keys=[],
+            )
 
         tier_cfg = get_tier_config(user.tier)
         remaining_daily = max(0, tier_cfg.daily_token_limit - user.usage.tokens_consumed_today)
@@ -992,6 +1470,12 @@ class SubscriptionManager(ISubscriptionManager):
             "tier_badge": tier_cfg.badge,
             "billing_cycle": user.billing_cycle,
             "status": user.status,
+            "cancel_at_period_end": bool(getattr(user, "cancel_at_period_end", False)),
+            "next_billing_date": getattr(user, "next_billing_date", ""),
+            "balance_usd": round(float(getattr(user, "balance_usd", 0.0)), 2),
+            "total_billed_usd": round(float(getattr(user, "total_billed_usd", 0.0)), 2),
+            "has_stripe_customer": bool(getattr(user, "stripe_customer_id", None)),
+            "has_active_stripe_subscription": bool(getattr(user, "stripe_subscription_id", None)),
             "api_keys": user.api_keys,
             "metrics": {
                 "tokens_consumed_today": user.usage.tokens_consumed_today,
@@ -1081,20 +1565,37 @@ class SubscriptionManager(ISubscriptionManager):
         self,
         user_id: str,
         reason: str = "Usuario canceló suscripción",
-        feedback: Optional[str] = None
+        feedback: Optional[str] = None,
+        cancel_remote: bool = True,
+        at_period_end: bool = False,
     ) -> Dict[str, Any]:
         """
-        Record subscription cancellation / churn event for a user.
+        Record subscription cancellation / churn event for a user and cancel any linked Stripe subscription.
         Updates user status to 'canceled', records churn reason and date, and emits webhook.
         """
         user = self.get_user(user_id) or self.get_user_by_api_key(user_id)
         if not user:
             raise AuthenticationError(f"Usuario {user_id} no encontrado.")
 
+        remote_cancel_info: Optional[Dict[str, Any]] = None
+        if cancel_remote and getattr(user, "stripe_subscription_id", None):
+            try:
+                remote_cancel_info = PaymentGatewayService.cancel_stripe_subscription(
+                    user.stripe_subscription_id,
+                    at_period_end=at_period_end,
+                )
+            except Exception as exc:
+                logger.warning(f"Remote Stripe subscription cancellation note for {user.user_id}: {exc}")
+
         with self._lock:
             now_iso = datetime.now(timezone.utc).isoformat()
-            user.status = "canceled"
-            user.churn_status = "churned"
+            if at_period_end:
+                user.cancel_at_period_end = True
+            else:
+                user.status = "canceled"
+                user.churn_status = "churned"
+                user.cancel_at_period_end = False
+                user.stripe_subscription_id = None
             user.churn_date = now_iso
             user.churn_reason = reason
             user.churn_feedback = feedback
@@ -1102,20 +1603,22 @@ class SubscriptionManager(ISubscriptionManager):
 
         try:
             from ..telemetry import cloud_telemetry
-            cloud_telemetry.record_audit_event("subscription_canceled", user.user_id, {"reason": reason, "churn_date": now_iso})
+            cloud_telemetry.record_audit_event("subscription_canceled", user.user_id, {"reason": reason, "churn_date": now_iso, "at_period_end": at_period_end})
             from .webhooks import webhook_manager
-            webhook_manager.emit_event("subscription.canceled", user.user_id, {"tier": user.tier.value, "reason": reason, "churn_date": now_iso})
+            webhook_manager.emit_event("subscription.canceled", user.user_id, {"tier": user.tier.value, "reason": reason, "churn_date": now_iso, "at_period_end": at_period_end})
         except Exception:
             pass
 
         return {
             "success": True,
-            "message": f"Suscripción del usuario {user.name} ({user.email}) cancelada.",
+            "message": f"Suscripción del usuario {user.name} ({user.email}) {'programada para cancelar al final del período' if at_period_end else 'cancelada'}.",
             "user_id": user.user_id,
-            "status": "canceled",
-            "churn_status": "churned",
+            "status": user.status,
+            "churn_status": user.churn_status,
+            "cancel_at_period_end": user.cancel_at_period_end,
             "churn_date": now_iso,
-            "churn_reason": reason
+            "churn_reason": reason,
+            "remote_stripe": remote_cancel_info,
         }
 
     def reactivate_subscription(
@@ -1211,11 +1714,12 @@ class SubscriptionManager(ISubscriptionManager):
         self._api_key_to_user.clear()
         for uid, udata in raw_data.items():
             usage_dict = udata.get("usage", {})
-            usage = UsageRecord(**usage_dict) if usage_dict else UsageRecord()
-            invoices = [Invoice(**inv) for inv in udata.get("invoices", [])]
+            usage = UsageRecord(**_filter_dataclass_kwargs(UsageRecord, usage_dict)) if usage_dict else UsageRecord()
+            invoices = [Invoice(**_filter_dataclass_kwargs(Invoice, inv)) for inv in udata.get("invoices", [])]
             tier_val = CloudTier(udata.get("tier", "free"))
             api_details = [
-                ApiKeyInfo(**d) for d in udata.get("api_key_details", udata.get("api_keys_detail", []))
+                ApiKeyInfo(**_filter_dataclass_kwargs(ApiKeyInfo, d))
+                for d in udata.get("api_key_details", udata.get("api_keys_detail", []))
             ]
             user = UserSubscription(
                 user_id=udata["user_id"],
@@ -1248,10 +1752,12 @@ class SubscriptionManager(ISubscriptionManager):
                 total_requests=int(udata.get("total_requests", getattr(usage, "daily_request_count", 0))),
                 stripe_customer_id=udata.get("stripe_customer_id", (udata.get("payment_details") or {}).get("stripe_customer_id")),
                 stripe_subscription_id=udata.get("stripe_subscription_id"),
+                cancel_at_period_end=bool(udata.get("cancel_at_period_end", False)),
             )
             self._users[uid] = user
             for key in user.api_keys:
                 self._api_key_to_user[key] = uid
+                self._api_key_to_user[hash_api_key(key)] = uid
         self._save_storage()
         return True
 
@@ -1302,6 +1808,8 @@ __all__ = [
     "UserSubscription",
     "SubscriptionManager",
     "subscription_manager",
+    "DEMO_SEED_USER_IDS",
+    "DEMO_SEED_API_KEYS",
     "mask_api_key",
     "hash_api_key",
     "TOKEN_PACK_CATALOG",

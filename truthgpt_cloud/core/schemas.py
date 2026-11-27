@@ -203,6 +203,12 @@ class InvoiceSchema(BaseModel):
     discount_applied_usd: float = Field(0.0, ge=0.0)
     promo_code: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    description: str = Field("TruthGPT Cloud Service Charge")
+    transaction_id: Optional[str] = None
+    stripe_session_id: Optional[str] = None
+    stripe_payment_intent_id: Optional[str] = None
+    stripe_invoice_id: Optional[str] = None
+    is_sandbox: bool = False
 
 
 class ApiKeyInfoSchema(BaseModel):

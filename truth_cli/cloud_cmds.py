@@ -471,5 +471,48 @@ def register_cloud_commands(cloud_app: typer.Typer):
         
         console.print(Panel(output, title="🐍 Verificación Formal de Contratos Python DbC", border_style=color))
 
+    @cloud_app.command("billing-check")
+    def billing_check(
+        test_stripe: bool = typer.Option(False, "--test-stripe", help="Probar conectividad real contra la API de Stripe"),
+        strict: bool = typer.Option(False, "--strict", help="Fallar con código de salida 1 si no está listo para cobros live"),
+    ):
+        """Inspect Stripe configuration and TruthGPT Cloud production billing readiness."""
+        from truthgpt_cloud.core.env import get_billing_readiness_report, load_cloud_env
+        from truthgpt_cloud.billing.gateways import PaymentGatewayService
+        from truthgpt_cloud.billing.subscription import DEMO_SEED_USER_IDS, subscription_manager
+
+        load_cloud_env()
+        demo_count = sum(1 for uid in getattr(subscription_manager, "_users", {}) if uid in DEMO_SEED_USER_IDS)
+        report = get_billing_readiness_report(demo_accounts_count=demo_count)
+
+        lines = [
+            f"[cyan]Entorno:[/cyan] {report['environment']} | [cyan]Modo:[/cyan] {report['mode']}",
+            f"[blue]Base URL:[/blue] {report['base_url']}",
+            f"[blue]Pricing Público:[/blue] {report['urls']['pricing']}",
+            f"[blue]Portal Cliente:[/blue] {report['urls']['portal']}",
+            f"[blue]Webhook Stripe:[/blue] {report['urls']['stripe_webhook']}",
+            f"[yellow]Listo para Test Charges:[/yellow] {report['ready_for_test_charges']}",
+            f"[green]Listo para Live Charges:[/green] {report['ready_for_live_charges']}",
+        ]
+        if test_stripe:
+            conn = PaymentGatewayService().test_stripe_connection()
+            lines.append(
+                f"[magenta]Stripe API:[/magenta] status={conn.get('status')} mode={conn.get('mode')} message={conn.get('message')}"
+            )
+        if report["blockers"]:
+            lines.append("\n[bold red]Bloqueadores:[/bold red]")
+            for blocker in report["blockers"]:
+                lines.append(f" • {blocker}")
+        if report["warnings"]:
+            lines.append("\n[bold yellow]Advertencias:[/bold yellow]")
+            for warning in report["warnings"]:
+                lines.append(f" • {warning}")
+
+        border = "green" if report["ready_for_live_charges"] else ("yellow" if report["ready_for_test_charges"] else "red")
+        console.print(Panel("\n".join(lines), title="💳 Estado de Cobros en Producción — TruthGPT Cloud", border_style=border))
+
+        if strict and not report["ready_for_live_charges"]:
+            raise typer.Exit(code=1)
+
 
 

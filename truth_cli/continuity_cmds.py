@@ -2,7 +2,6 @@ import typer
 import asyncio
 from rich.console import Console
 from rich.table import Table
-from modules.persistence.task_manager import get_persistence_manager, settings
 
 app = typer.Typer(help="⏳ Manage persistent agent tasks and system continuity.")
 console = Console()
@@ -10,6 +9,8 @@ console = Console()
 @app.command("list")
 def list_tasks():
     """List all active persistent tasks."""
+    from modules.persistence.task_manager import get_persistence_manager
+
     async def _list():
         pm = get_persistence_manager()
         tasks = await pm.list_active_tasks()
@@ -62,6 +63,8 @@ def show_dashboard():
 @app.command("offload")
 def cloud_offload():
     """Emergency sync all tasks to the cloud swarm node."""
+    from modules.persistence.task_manager import get_persistence_manager, settings
+
     async def _offload():
         pm = get_persistence_manager()
         if not settings.remote_url:

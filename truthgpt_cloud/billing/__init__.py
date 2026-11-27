@@ -15,6 +15,8 @@ from .subscription import (
     SubscriptionManager,
     subscription_manager,
     TOKEN_PACK_CATALOG,
+    DEMO_SEED_USER_IDS,
+    DEMO_SEED_API_KEYS,
     mask_api_key,
     hash_api_key,
 )
@@ -50,6 +52,7 @@ from ..core.exceptions import (
 from .token_packs import (
     TOKEN_PACK_CATALOG,
     get_token_pack_catalog,
+    normalize_pack_id,
     get_token_pack,
     validate_token_pack_id,
 )
@@ -81,8 +84,11 @@ __all__ = [
     # Managers & Services
     "SubscriptionManager",
     "subscription_manager",
+    "DEMO_SEED_USER_IDS",
+    "DEMO_SEED_API_KEYS",
     "TOKEN_PACK_CATALOG",
     "get_token_pack_catalog",
+    "normalize_pack_id",
     "get_token_pack",
     "validate_token_pack_id",
     "VALID_PROMO_CODES",
